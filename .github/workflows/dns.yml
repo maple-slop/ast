@@ -1,0 +1,105 @@
+name: dns
+
+# Snapshot which enumerated hostnames resolve, into results/dns/<platform>/.
+# Reads results/enum/ but never writes it, so it can run beside enum; it is
+# timed for the gap at the end of each 6-hour enum cycle (enum starts at
+# 0 */6 and stops starting programs after 270m).
+
+on:
+  schedule:
+    - cron: "10 5,11,17,23 * * *"
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Only this platform (hackerone, bugcrowd, intigriti, yeswehack, hackenproof); blank for all"
+        required: false
+        default: ""
+      handle:
+        description: "Only this program: its folder under results/enum/<platform>/ (intigriti: <company>/<program>), checked now; set platform too"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dns-${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  dns:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(github.event.inputs.platform && format('["{0}"]', github.event.inputs.platform) || '["hackerone","bugcrowd","intigriti","yeswehack","hackenproof"]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Check out data branch at results/
+        uses: actions/checkout@v7
+        with:
+          ref: data
+          path: results
+          fetch-depth: 1
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Cache dnsx
+        id: dnsx-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/go/bin/dnsx
+          key: dnsx-${{ runner.os }}-v1
+
+      - name: Install dnsx
+        if: steps.dnsx-cache.outputs.cache-hit != 'true'
+        run: go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@latest
+
+      - name: Wire tools to PATH
+        run: echo "$HOME/go/bin" >> $GITHUB_PATH
+
+      - name: Build
+        run: go build -o assets .
+
+      - name: Run dns (${{ matrix.platform }})
+        env:
+          ARG_HANDLE: ${{ github.event.inputs.handle }}
+        run: |
+          # 200 dnsx threads (the default): more did not go faster against
+          # the public resolvers, and a fifth of the lookups failed.
+          ARGS=("dns" "--platform" "${{ matrix.platform }}")
+          if [ -n "$ARG_HANDLE" ]; then
+            ARGS+=("--handle" "$ARG_HANDLE")
+          else
+            # Each program about once a day: unfinished checks first, then the
+            # stalest. Stop starting new chunks after 35m so the job publishes
+            # before the next enum cycle; a large program (bugcrowd/etsy) is
+            # checked over several runs, resuming where the last one stopped.
+            ARGS+=("--every" "24h" "--budget" "35m")
+          fi
+          # A chunk still running at 45m is stopped (SIGTERM) and dropped;
+          # finished chunks are already written, get published, and the next
+          # run resumes after them.
+          rc=0
+          timeout 45m ./assets "${ARGS[@]}" || rc=$?
+          if [ "$rc" = 124 ]; then
+            echo "::warning::stopped at 45m; the next run resumes after the last finished chunk"
+            rc=0
+          fi
+          exit "$rc"
+
+      - name: Publish data (${{ matrix.platform }})
+        # Publish partial results even when dns exits with an error.
+        if: ${{ !cancelled() }}
+        run: |
+          git config --global user.name "data-update-bot"
+          git config --global user.email "data-update-bot@users.noreply.github.com"
+          mkdir -p "results/dns/${{ matrix.platform }}"
+          scripts/push-data.sh "dns ${{ matrix.platform }} update $(date -u +'%Y-%m-%dT%H:%MZ')" "dns/${{ matrix.platform }}"

@@ -1,0 +1,137 @@
+name: enum
+
+on:
+  # Runs often; each run only picks up programs and wildcards that are due
+  # (see --scan-every / --deep-every below), so work spreads over many runs.
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      ports:
+        description: "Run naabu (true/false)"
+        required: false
+        default: "false"
+      dns:
+        description: "Run dnsx"
+        required: false
+        default: "false"
+      tls:
+        description: "Run tlsx"
+        required: false
+        default: "false"
+      discovery:
+        description: "Extra discovery steps (comma list: all-sources,amass,dnsx-brute,alterx; empty for none)"
+        required: false
+        default: "amass"
+      platform:
+        description: "Only this platform (hackerone, bugcrowd, intigriti, yeswehack, hackenproof); blank for all"
+        required: false
+        default: ""
+      handle:
+        description: "Only this program handle, scanned now regardless of when it was last scanned (set platform too)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: enum-${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  enum:
+    strategy:
+      fail-fast: false
+      matrix:
+        # A manual run can be limited to one platform; otherwise all of them.
+        platform: ${{ fromJSON(github.event.inputs.platform && format('["{0}"]', github.event.inputs.platform) || '["hackerone","bugcrowd","intigriti","yeswehack","hackenproof"]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    concurrency:
+      group: enum-${{ matrix.platform }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Check out data branch at results/
+        uses: actions/checkout@v7
+        with:
+          ref: data
+          path: results
+          fetch-depth: 1
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Cache ProjectDiscovery binaries
+        id: pd-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/bin/subfinder
+            ~/go/bin/httpx
+            ~/go/bin/dnsx
+            ~/go/bin/tlsx
+            ~/go/bin/naabu
+            ~/go/bin/amass
+          key: pd-tools-${{ runner.os }}-v3
+
+      - name: Install ProjectDiscovery tools
+        if: steps.pd-cache.outputs.cache-hit != 'true'
+        run: |
+          go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest
+          go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest
+          go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@latest
+          go install -v github.com/projectdiscovery/tlsx/cmd/tlsx@latest
+          go install -v github.com/projectdiscovery/naabu/v2/cmd/naabu@latest
+          go install -v github.com/owasp-amass/amass/v4/cmd/amass@v4.2.0
+
+      - name: Install Alterx
+        if: contains(github.event.inputs.discovery, 'alterx')
+        run: go install -v github.com/projectdiscovery/alterx/cmd/alterx@latest
+
+      - name: Wire tools to PATH
+        run: echo "$HOME/go/bin" >> $GITHUB_PATH
+
+      - name: Build
+        run: go build -o assets .
+
+      - name: Run enum (${{ matrix.platform }})
+        env:
+          ARG_PORTS: ${{ github.event.inputs.ports }}
+          ARG_DNS: ${{ github.event.inputs.dns }}
+          ARG_TLS: ${{ github.event.inputs.tls }}
+          ARG_DISCOVERY: ${{ github.event.inputs.discovery }}
+          ARG_HANDLE: ${{ github.event.inputs.handle }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          # Scheduled runs have no inputs: Subfinder's default sources + Amass.
+          [ "$EVENT" = "schedule" ] && ARG_DISCOVERY="amass"
+          ARGS=("enum" "--silent" "--platform" "${{ matrix.platform }}" "--concurrency" "8")
+          [ "$ARG_PORTS" = "true" ] && ARGS+=("--ports")
+          [ "$ARG_DNS" = "true" ] && ARGS+=("--dns")
+          [ "$ARG_TLS" = "true" ] && ARGS+=("--tls")
+          [ -n "$ARG_DISCOVERY" ] && ARGS+=("--discovery" "$ARG_DISCOVERY")
+          if [ -n "$ARG_HANDLE" ]; then
+            ARGS+=("--handle" "$ARG_HANDLE")
+          else
+            # Regular scan every 2 days, extra discovery per wildcard every 14 days,
+            # at most 20 wildcards of one program per run. Stop starting programs
+            # after 4.5h so the job finishes and commits well before its 350m timeout.
+            ARGS+=("--scan-every" "48h" "--deep-every" "336h" "--deep-max-wildcards" "20" "--budget" "270m")
+          fi
+          ./assets "${ARGS[@]}"
+
+      - name: Publish data (${{ matrix.platform }})
+        # Publish partial results even when enum exits with an error.
+        if: ${{ !cancelled() }}
+        run: |
+          git config --global user.name "data-update-bot"
+          git config --global user.email "data-update-bot@users.noreply.github.com"
+          mkdir -p "results/enum/${{ matrix.platform }}"
+          scripts/push-data.sh "enum ${{ matrix.platform }} update $(date -u +'%Y-%m-%dT%H:%MZ')" "enum/${{ matrix.platform }}"

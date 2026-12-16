@@ -1,0 +1,77 @@
+name: scrape
+
+on:
+  schedule:
+    - cron: "0 12 * * *"
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Scrape one platform only (leave blank for all)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: scrape
+  cancel-in-progress: false
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Check out data branch at results/
+        uses: actions/checkout@v7
+        with:
+          ref: data
+          path: results
+          fetch-depth: 1
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build
+        run: go build -o assets .
+
+      - name: Run scrape
+        env:
+          HACKENPROOF_BYPASS: ${{ secrets.HACKENPROOF_BYPASS }}
+        run: |
+          if [ -n "${{ github.event.inputs.platform }}" ]; then
+            ./assets scrape --silent --platform "${{ github.event.inputs.platform }}"
+          else
+            ./assets scrape --silent
+          fi
+
+      - name: Publish data
+        # Platforms that did scrape are saved even when another one failed;
+        # scrape never overwrites a platform's data with an empty result.
+        if: ${{ !cancelled() }}
+        run: |
+          git config --global user.name "data-update-bot"
+          git config --global user.email "data-update-bot@users.noreply.github.com"
+          scripts/push-data.sh "scrape update $(date -u +'%Y-%m-%dT%H:%MZ')" platforms aggregates index.json.zst
+
+      - name: Commit README
+        if: ${{ !cancelled() }}
+        run: |
+          git add README.md
+          if git diff --staged --quiet; then
+            echo "README unchanged"
+            exit 0
+          fi
+          git commit -m "readme: update program counts"
+          for attempt in 1 2 3 4 5; do
+            git pull -q --rebase origin "$GITHUB_REF_NAME" || true
+            git push && exit 0
+            sleep $((RANDOM % 10 + 5))
+          done
+          exit 1
