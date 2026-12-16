@@ -39,7 +39,22 @@ var (
 	silent     bool
 	verbose    bool
 	configPath string
+	resultsDir string
 )
+
+func loadConfig() (*config.Config, error) {
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return nil, err
+	}
+	if resultsDir != "" {
+		cfg.ResultsDir = resultsDir
+		if err := config.Validate(cfg); err != nil {
+			return nil, err
+		}
+	}
+	return cfg, nil
+}
 
 func Execute() error {
 	log.Logger = log.Output(zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: time.RFC3339})
@@ -56,8 +71,10 @@ func Execute() error {
 	rootCmd.PersistentFlags().BoolVar(&silent, "silent", false, "Run without logs")
 	rootCmd.PersistentFlags().BoolVar(&verbose, "verbose", false, "Verbose debug logs (per-request timing)")
 	rootCmd.PersistentFlags().StringVar(&configPath, "config", "", "Path to YAML config")
+	rootCmd.PersistentFlags().StringVar(&resultsDir, "results-dir", "", "Override results directory (default from config or \"results\")")
 
 	rootCmd.AddCommand(scrapeCmd())
+	rootCmd.AddCommand(importCSVCmd())
 	rootCmd.AddCommand(readmeCmd())
 	rootCmd.AddCommand(enumCmd())
 	rootCmd.AddCommand(dnsCmd())
@@ -72,7 +89,7 @@ func statusCmd() *cobra.Command {
 		Short: "Show data freshness and per-platform stats",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			applyLogLevel()
-			cfg, err := config.Load(configPath)
+			cfg, err := loadConfig()
 			if err != nil {
 				return err
 			}
@@ -141,7 +158,7 @@ func scrapeCmd() *cobra.Command {
 			"  assets scrape --platform yeswehack --platform bugcrowd",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			applyLogLevel()
-			cfg, err := config.Load(configPath)
+			cfg, err := loadConfig()
 			if err != nil {
 				return err
 			}
@@ -160,6 +177,60 @@ func scrapeCmd() *cobra.Command {
 	return cmd
 }
 
+func importCSVCmd() *cobra.Command {
+	var dir, platName string
+	var private bool
+	cmd := &cobra.Command{
+		Use:     "import-csv",
+		Short:   "Import manually exported HackerOne scope CSVs into results/ (no scraping)",
+		Example: "  assets import-csv --dir ./csv-exports --results-dir ./out",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			applyLogLevel()
+			cfg, err := loadConfig()
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(dir) == "" {
+				return fmt.Errorf("--dir is required")
+			}
+			if !platform.IsKnownPlatform(platName) {
+				return fmt.Errorf("unknown platform: %s", platName)
+			}
+			programs, err := hackerone.ImportCSVDir(dir, hackerone.ImportCSVOptions{
+				Platform: platName,
+				Private:  private,
+			})
+			if err != nil {
+				return err
+			}
+			st := store.New(cfg.ResultsDir)
+			if err := st.WritePrograms(platName, programs); err != nil {
+				return fmt.Errorf("write %s: %w", platName, err)
+			}
+			all, err := readAllPrograms(st, allPlatformKeys())
+			if err != nil {
+				return err
+			}
+			if err := st.WriteAggregates(all); err != nil {
+				return fmt.Errorf("write aggregates: %w", err)
+			}
+			if err := st.WriteIndex(all); err != nil {
+				return fmt.Errorf("write index: %w", err)
+			}
+			scopes := 0
+			for _, p := range programs {
+				scopes += len(p.Scopes)
+			}
+			log.Info().Str("platform", platName).Int("programs", len(programs)).Int("scopes", scopes).Str("results_dir", cfg.ResultsDir).Msg("csv import done")
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dir, "dir", "", "Directory containing HackerOne scope CSV exports")
+	cmd.Flags().StringVar(&platName, "platform", config.PlatformHackerOne, "Target platform key in results/platforms/")
+	cmd.Flags().BoolVar(&private, "private", true, "Mark imported programs as private")
+	return cmd
+}
+
 func dnsCmd() *cobra.Command {
 	var handle, platName, resolvers string
 	var every, budget time.Duration
@@ -171,7 +242,7 @@ func dnsCmd() *cobra.Command {
 			"  assets dns --platform bugcrowd --every 24h --budget 40m",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			applyLogLevel()
-			cfg, err := config.Load(configPath)
+			cfg, err := loadConfig()
 			if err != nil {
 				return err
 			}
@@ -228,7 +299,7 @@ func enumCmd() *cobra.Command {
 			"  assets enum --ports --dns --tls",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			applyLogLevel()
-			cfg, err := config.Load(configPath)
+			cfg, err := loadConfig()
 			if err != nil {
 				return err
 			}
@@ -258,8 +329,9 @@ func enumCmd() *cobra.Command {
 				log.Warn().Err(err).Msg("resolvers fetch failed, falling back to tool defaults")
 				resolvers = ""
 			}
+			enumDir := filepath.Join(cfg.ResultsDir, "enum")
 			rcfg := runner.Config{
-				OutputDir:     runner.DefaultEnumDir(),
+				OutputDir:     enumDir,
 				ResolversPath: resolvers,
 				TargetWorkers: 8,
 				SubfinderArgs: tools.SubfinderOptions{
@@ -299,7 +371,7 @@ func enumCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			work := runner.PlanWork(runner.DefaultEnumDir(), programs, runner.PlanOptions{
+			work := runner.PlanWork(enumDir, programs, runner.PlanOptions{
 				Now:          start.UTC(),
 				ScanEvery:    scanEvery,
 				Deep:         discovery.Any(),
@@ -358,7 +430,7 @@ func enumCmd() *cobra.Command {
 			}
 			close(jobs)
 			wg.Wait()
-			if err := writeTakeoverFindings(cfg, runner.DefaultEnumDir(), done, findingsByPlatform); err != nil {
+			if err := writeTakeoverFindings(cfg, enumDir, done, findingsByPlatform); err != nil {
 				return err
 			}
 			log.Info().Int("due", len(work)).Int("left", skipped).Dur("elapsed", time.Since(start).Round(time.Second)).Msg("enum done")
@@ -498,7 +570,7 @@ func readmeCmd() *cobra.Command {
 		Short: "Regenerate README from data/",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			applyLogLevel()
-			cfg, err := config.Load(configPath)
+			cfg, err := loadConfig()
 			if err != nil {
 				return err
 			}

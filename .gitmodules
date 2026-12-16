@@ -1,0 +1,4 @@
+[submodule "private"]
+	path = private
+	url = git@github.com:maple-slop/ast-private.git
+	ignore = all

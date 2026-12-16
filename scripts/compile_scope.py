@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Compile in-scope hostnames from Assets results/ into one flat list.
 
-Sources (truth = this repo):
-  results/platforms/*.json          program scopes (URL / WILDCARD / API entries)
-  results/enum/<plat>/<handle>/hostnames.txt   enumerated subdomains (optional, --enum)
-  results/dns/<plat>/<handle>/resolved.txt     hosts that resolved at the last `assets dns` run (--resolved)
+Sources (truth = this repo + optional private/results/):
+  <root>/platforms/*.json          program scopes (URL / WILDCARD / API entries)
+  <root>/enum/<plat>/<handle>/hostnames.txt   enumerated subdomains (optional, --enum)
+  <root>/dns/<plat>/<handle>/resolved.txt     hosts that resolved at the last `assets dns` run (--resolved)
 
 What it fixes compared to `cat **/hostnames.txt`:
   * drops garbage lines (Bugcrowd redactions "████", prose, IPs, invalid hostnames)
@@ -39,8 +39,31 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent / "results"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+ROOT = REPO_ROOT / "results"
+PRIVATE_ROOT = REPO_ROOT / "private" / "results"
 WEB_TYPES = {"URL", "WILDCARD", "API"}
+
+
+def resolve_roots(
+    results_dirs: list[str] | None = None,
+    public_only: bool = False,
+    private_only: bool = False,
+) -> list[tuple[Path, bool]]:
+    """Return [(root_path, default_private), ...] for the selected data roots."""
+    if results_dirs:
+        roots = []
+        priv_resolved = PRIVATE_ROOT.resolve()
+        for raw in results_dirs:
+            p = Path(raw)
+            roots.append((p, p.resolve() == priv_resolved))
+        return roots
+    roots: list[tuple[Path, bool]] = []
+    if not private_only and (ROOT / "platforms").is_dir():
+        roots.append((ROOT, False))
+    if not public_only and (PRIVATE_ROOT / "platforms").is_dir():
+        roots.append((PRIVATE_ROOT, True))
+    return roots
 
 # Common TLDs used to expand "example.*" style regional wildcards. Override with --tlds FILE.
 DEFAULT_TLDS = """
@@ -208,6 +231,8 @@ SCRAPER_FIX_DATE = "2026-12-15"
 
 
 def asset_reward(prog: dict, scope: dict) -> bool:
+    if scope.get("eligible_for_bounty") is not None:
+        return bool(scope["eligible_for_bounty"])
     plat = prog.get("platform")
     sev = (scope.get("max_severity") or "").strip().lower()
     # Data scraped before the scraper fixes of 2026-12-15 has wrong offers_bounty on two platforms;
@@ -250,10 +275,10 @@ def pattern_regex(pat: str, subdomains: bool) -> re.Pattern:
 
 
 class Program:
-    __slots__ = ("key", "name", "incl", "excl")
+    __slots__ = ("root", "key", "name", "private", "incl", "excl")
 
-    def __init__(self, key, name):
-        self.key, self.name = key, name
+    def __init__(self, root: Path, key: str, name: str, private: bool = False):
+        self.root, self.key, self.name, self.private = root, key, name, private
         self.incl = []  # (pattern, subdomains, regex, bounty, path_only)
         self.excl = []  # (pattern, regex)
 
@@ -277,29 +302,43 @@ def specificity(pat: str) -> tuple[int, int, int]:
     return ("*" not in pat, sum("*" not in l for l in labels), len(pat.replace("*", "")))
 
 
-def load_programs(platforms: set[str] | None, include_paused: bool = False) -> list[Program]:
+def load_programs(
+    platforms: set[str] | None,
+    include_paused: bool = False,
+    roots: list[tuple[Path, bool]] | None = None,
+    public_only: bool = False,
+    private_only: bool = False,
+) -> list[Program]:
+    if roots is None:
+        roots = resolve_roots(public_only=public_only, private_only=private_only)
     progs = []
-    for f in data_glob(str(ROOT / "platforms" / "*.json")):
-        for p in json.loads(read_data(f)):
-            if platforms and p.get("platform") not in platforms:
-                continue
-            if p.get("paused") and not include_paused:
-                continue  # not accepting submissions
-            pr = Program(f"{p['platform']}/{p['handle']}", p.get("name") or "")
-            for sc in p.get("scopes") or []:
-                if sc.get("type") not in WEB_TYPES:
+    for root, default_private in roots:
+        for f in data_glob(str(root / "platforms" / "*.json")):
+            for p in json.loads(read_data(f)):
+                if platforms and p.get("platform") not in platforms:
                     continue
-                ident = sc.get("identifier") or ""
-                after = ident.split("://", 1)[-1]
-                path = re.split(r"[/?#]", after, maxsplit=1)[1] if re.search(r"[/?#]", after) else ""
-                path_only = path.strip("*/") != ""
-                for pat, subs in identifier_tokens(ident):
-                    rx = pattern_regex(pat, subs)
-                    if sc.get("eligible"):
-                        pr.incl.append((pat, subs, rx, asset_reward(p, sc), path_only))
-                    elif not path_only:  # excluding a path doesn't exclude the host
-                        pr.excl.append((pat, rx))
-            progs.append(pr)
+                if p.get("paused") and not include_paused:
+                    continue  # not accepting submissions
+                is_priv = bool(p.get("private")) or default_private
+                if public_only and is_priv:
+                    continue
+                if private_only and not is_priv:
+                    continue
+                pr = Program(root, f"{p['platform']}/{p['handle']}", p.get("name") or "", private=is_priv)
+                for sc in p.get("scopes") or []:
+                    if sc.get("type") not in WEB_TYPES:
+                        continue
+                    ident = sc.get("identifier") or ""
+                    after = ident.split("://", 1)[-1]
+                    path = re.split(r"[/?#]", after, maxsplit=1)[1] if re.search(r"[/?#]", after) else ""
+                    path_only = path.strip("*/") != ""
+                    for pat, subs in identifier_tokens(ident):
+                        rx = pattern_regex(pat, subs)
+                        if sc.get("eligible"):
+                            pr.incl.append((pat, subs, rx, asset_reward(p, sc), path_only))
+                        elif not path_only:  # excluding a path doesn't exclude the host
+                            pr.excl.append((pat, rx))
+                progs.append(pr)
     return progs
 
 
@@ -311,15 +350,18 @@ def load_tlds(path: str | None) -> list[str]:
     return [l.strip().lower().lstrip(".") for l in open(path) if l.strip() and not l.startswith("#")]
 
 
-def load_resolved() -> tuple[set[str], set[str]]:
-    """Hosts in any results/dns/<plat>/<dir>/resolved.txt, and the programs that have a snapshot."""
+def load_resolved(roots: list[tuple[Path, bool]] | None = None) -> tuple[set[str], set[str]]:
+    """Hosts in any <root>/dns/<plat>/<dir>/resolved.txt, and the programs that have a snapshot."""
+    if roots is None:
+        roots = resolve_roots()
     live, progs = set(), set()
-    for f, plat, handle in program_files(ROOT / "dns", "resolved.txt"):
-        meta = ROOT / "enum" / plat / handle / "meta.json"
-        if data_exists(str(meta)):
-            handle = json.loads(read_data(str(meta))).get("handle", handle)
-        progs.add(f"{plat}/{handle}")
-        live.update(l.strip() for l in read_data(f).splitlines() if l.strip())
+    for root, _ in roots:
+        for f, plat, handle in program_files(root / "dns", "resolved.txt"):
+            meta = root / "enum" / plat / handle / "meta.json"
+            if data_exists(str(meta)):
+                handle = json.loads(read_data(str(meta))).get("handle", handle)
+            progs.add(f"{plat}/{handle}")
+            live.update(l.strip() for l in read_data(f).splitlines() if l.strip())
     return live, progs
 
 
@@ -349,11 +391,25 @@ def main() -> int:
     ap.add_argument("--resolved", action="store_true",
                     help="keep only hosts in results/dns/<platform>/<handle>/resolved.txt: they resolved at the last DNS snapshot "
                          "and their answer is not the zone's wildcard answer (TLD-expanded hosts: use --resolve)")
+    ap.add_argument("--results-dir", action="append",
+                    help="results directory to read (repeatable; default: results/ + private/results/ if present)")
+    ap.add_argument("--public-only", action="store_true", help="exclude private programs (private/results/)")
+    ap.add_argument("--private-only", action="store_true", help="only include private programs (private/results/)")
     ap.add_argument("--tsv", action="store_true", help="host<TAB>programs<TAB>bounty<TAB>source")
     args = ap.parse_args()
 
-    progs = load_programs(set(args.platform) if args.platform else None, args.include_paused)
-    bykey = {p.key: p for p in progs}
+    if args.public_only and args.private_only:
+        ap.error("--public-only and --private-only cannot be used together")
+
+    roots = resolve_roots(args.results_dir, args.public_only, args.private_only)
+    progs = load_programs(
+        set(args.platform) if args.platform else None,
+        args.include_paused,
+        roots=roots,
+        public_only=args.public_only,
+        private_only=args.private_only,
+    )
+    bykey = {(p.root, p.key): p for p in progs}
     tlds = load_tlds(args.tlds)
     out: dict[str, dict] = {}  # item -> {progs:set, bounty:bool, src:set}
 
@@ -401,25 +457,26 @@ def main() -> int:
                     tld_expanded.add(host)
 
     if args.mode == "hosts" and not args.no_enum:
-        for f, plat, handle in program_files(ROOT / "enum", "hostnames.txt"):
-            d = os.path.dirname(f)
-            meta = os.path.join(d, "meta.json")
-            if data_exists(meta):
-                handle = json.loads(read_data(meta)).get("handle", handle)
-            pr = bykey.get(f"{plat}/{handle}")
-            if pr is None:
-                continue  # program filtered out or no longer listed
-            for line in read_data(f).splitlines():
-                h = line.strip().lower().rstrip(".")
-                if not HOST_RE.match(h):
-                    continue
-                rules = pr.match(h)
-                rules = [r for r in rules if not (r[4] and h in SHARED_HOSTS and not args.keep_shared)]
-                if rules:
-                    add(h, pr, any(r[3] for r in rules), "enum")
+        for root, _ in roots:
+            for f, plat, handle in program_files(root / "enum", "hostnames.txt"):
+                d = os.path.dirname(f)
+                meta = os.path.join(d, "meta.json")
+                if data_exists(meta):
+                    handle = json.loads(read_data(meta)).get("handle", handle)
+                pr = bykey.get((root, f"{plat}/{handle}"))
+                if pr is None:
+                    continue  # program filtered out or no longer listed
+                for line in read_data(f).splitlines():
+                    h = line.strip().lower().rstrip(".")
+                    if not HOST_RE.match(h):
+                        continue
+                    rules = pr.match(h)
+                    rules = [r for r in rules if not (r[4] and h in SHARED_HOSTS and not args.keep_shared)]
+                    if rules:
+                        add(h, pr, any(r[3] for r in rules), "enum")
 
     if args.resolved and args.mode == "hosts":
-        live, snapshots = load_resolved()
+        live, snapshots = load_resolved(roots)
         missing = sorted({k for e in out.values() for k in e["progs"]} - snapshots)
         if missing:
             print(f"[compile_scope] --resolved: {len(missing)} programs have no DNS snapshot yet; "

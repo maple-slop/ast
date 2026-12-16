@@ -28,11 +28,12 @@ const (
 )
 
 type Scope struct {
-	Identifier  string    `json:"identifier"`
-	Type        AssetType `json:"type"`
-	Eligible    bool      `json:"eligible"`
-	MaxSeverity string    `json:"max_severity,omitempty"`
-	Description string    `json:"description,omitempty"`
+	Identifier        string    `json:"identifier"`
+	Type              AssetType `json:"type"`
+	Eligible          bool      `json:"eligible"`
+	EligibleForBounty *bool     `json:"eligible_for_bounty,omitempty"`
+	MaxSeverity       string    `json:"max_severity,omitempty"`
+	Description       string    `json:"description,omitempty"`
 }
 
 type Program struct {
@@ -42,6 +43,7 @@ type Program struct {
 	URL          string `json:"url"`
 	OffersBounty bool   `json:"offers_bounty"`
 	Managed      bool   `json:"managed,omitempty"`
+	Private      bool   `json:"private,omitempty"`
 	// Paused is set when the platform lists the program but it is not accepting submissions right now
 	// (HackerOne submission_state "paused", Intigriti status suspended, ...). Its scope is still recorded.
 	Paused    bool      `json:"paused,omitempty"`

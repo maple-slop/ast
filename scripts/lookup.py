@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Find which bug bounty program(s) a URL or hostname belongs to.
 
-Reads the data branch checkout at results/ (see `make data`) and matches each
-input host against every program's scope rules, using the same scope parsing
-as compile_scope.py. For each match it shows the program, its URL, whether the
+Reads the data branch checkout at results/ (see `make data`) — plus
+private/results/ automatically when present — and matches each input host
+against every program's scope rules, using the same scope parsing as
+compile_scope.py. For each match it shows the program, its URL, whether the
 matched asset pays a bounty, the scope rule that matched, and what the repo's
 enumeration knows about the host (discovery sources, httpx status and title).
 
@@ -49,12 +50,14 @@ class Rule:
 
 @dataclass
 class Prog:
+    root: str
     platform: str
     handle: str
     name: str
     url: str
     offers_bounty: bool
     paused: bool = False  # listed, but not accepting submissions right now
+    private: bool = False
     rules: list[Rule] = field(default_factory=list)
 
 
@@ -64,23 +67,34 @@ def identifier_path(ident: str) -> str:
     return after[m.start():].strip("*").rstrip("/") if m else ""
 
 
-def load_programs() -> list[Prog]:
+def load_programs(
+    roots: list[tuple[cs.Path, bool]],
+    public_only: bool = False,
+    private_only: bool = False,
+) -> list[Prog]:
     progs = []
-    for f in cs.data_glob(os.path.join(ROOT, "platforms", "*.json")):
-        for p in json.loads(cs.read_data(f)):
-            prog = Prog(p.get("platform", ""), p.get("handle", ""), p.get("name") or "", p.get("url") or "",
-                        bool(p.get("offers_bounty")), bool(p.get("paused")))
-            for sc in p.get("scopes") or []:
-                if sc.get("type") not in cs.WEB_TYPES:
+    for root, default_private in roots:
+        root_str = str(root)
+        for f in cs.data_glob(os.path.join(root_str, "platforms", "*.json")):
+            for p in json.loads(cs.read_data(f)):
+                is_priv = bool(p.get("private")) or default_private
+                if public_only and is_priv:
                     continue
-                ident = sc.get("identifier") or ""
-                path = identifier_path(ident)
-                for pat, subs in cs.identifier_tokens(ident):
-                    prog.rules.append(Rule(ident, sc.get("type", ""), bool(sc.get("eligible")),
-                                           cs.asset_reward(p, sc) if sc.get("eligible") else False,
-                                           sc.get("max_severity") or "", pat, cs.pattern_regex(pat, subs), path))
-            if prog.rules:
-                progs.append(prog)
+                if private_only and not is_priv:
+                    continue
+                prog = Prog(root_str, p.get("platform", ""), p.get("handle", ""), p.get("name") or "", p.get("url") or "",
+                            bool(p.get("offers_bounty")), bool(p.get("paused")), is_priv)
+                for sc in p.get("scopes") or []:
+                    if sc.get("type") not in cs.WEB_TYPES:
+                        continue
+                    ident = sc.get("identifier") or ""
+                    path = identifier_path(ident)
+                    for pat, subs in cs.identifier_tokens(ident):
+                        prog.rules.append(Rule(ident, sc.get("type", ""), bool(sc.get("eligible")),
+                                               cs.asset_reward(p, sc) if sc.get("eligible") else False,
+                                               sc.get("max_severity") or "", pat, cs.pattern_regex(pat, subs), path))
+                if prog.rules:
+                    progs.append(prog)
     return progs
 
 
@@ -114,7 +128,7 @@ def match_program(prog: Prog, host: str, path: str):
 
 
 def enum_info(prog: Prog, host: str) -> dict:
-    d = os.path.join(ROOT, "enum", prog.platform, prog.handle)
+    d = os.path.join(prog.root, "enum", prog.platform, prog.handle)
     info = {"enumerated": False, "sources": [], "alive": []}
     if not os.path.isdir(d):
         return info
@@ -151,6 +165,7 @@ def lookup(progs: list[Prog], raw: str, in_scope_only: bool) -> dict:
             "name": prog.name,
             "program_url": prog.url,
             "paused": prog.paused,
+            "private": prog.private,
             "bounty": status == "in-scope" and any(r.bounty for r in inc),
             "matched_scope": sorted({f"{r.identifier} [{r.type}{', ' + r.severity if r.severity else ''}]" for r in inc}),
             "out_of_scope_rules": sorted({r.identifier for r in exc}),
@@ -165,6 +180,7 @@ def lookup(progs: list[Prog], raw: str, in_scope_only: bool) -> dict:
         "bounty": any(m["bounty"] for m in ms),
         "in_scope_programs": sum(m["status"] == "in-scope" for m in ms),
         "in_scope_open": any(m["status"] == "in-scope" and not m["paused"] for m in ms),
+        "in_scope_private": any(m["status"] == "in-scope" and m["private"] for m in ms),
         "out_of_scope_programs": sum(m["status"] == "out-of-scope" for m in ms),
     }
     return out
@@ -198,6 +214,8 @@ def print_text(res: dict) -> None:
             tag = "IN SCOPE, bounty" if m["bounty"] else "IN SCOPE, no bounty"
         if m["paused"]:
             tag += ", PAUSED"
+        if m["private"]:
+            tag += ", PRIVATE"
         print(f"   [{tag}] {m['platform']}/{m['handle']} — {m['name']}")
         print(f"     program: {m['program_url']}")
         for s in m["matched_scope"]:
@@ -217,13 +235,21 @@ def main() -> int:
     ap.add_argument("inputs", nargs="*", help="URLs or hostnames (read from stdin when none are given)")
     ap.add_argument("--json", action="store_true", help="print one JSON object per input")
     ap.add_argument("--in-scope", action="store_true", help="hide programs where the host is out of scope")
+    ap.add_argument("--results-dir", action="append",
+                    help="results directory to read (repeatable; default: results/ + private/results/ if present)")
+    ap.add_argument("--public-only", action="store_true", help="exclude private programs (private/results/)")
+    ap.add_argument("--private-only", action="store_true", help="only include private programs (private/results/)")
     args = ap.parse_args()
 
-    if not os.path.isdir(os.path.join(ROOT, "platforms")):
-        print(f"no data at {ROOT}; run `make data` first", file=sys.stderr)
+    if args.public_only and args.private_only:
+        ap.error("--public-only and --private-only cannot be used together")
+
+    roots = cs.resolve_roots(args.results_dir, args.public_only, args.private_only)
+    if not roots:
+        print(f"no data at {ROOT} (or {cs.PRIVATE_ROOT}); run `make data` first", file=sys.stderr)
         return 2
     inputs = args.inputs or [l for l in (x.strip() for x in sys.stdin) if l and not l.startswith("#")]
-    progs = load_programs()
+    progs = load_programs(roots, args.public_only, args.private_only)
     for raw in inputs:
         res = lookup(progs, raw, args.in_scope)
         if args.json:
