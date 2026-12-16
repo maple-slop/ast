@@ -1,13 +1,14 @@
 name: dns
 
 # Snapshot which enumerated hostnames resolve, into results/dns/<platform>/.
-# Reads results/enum/ but never writes it, so it can run beside enum; it is
-# timed for the gap at the end of each 6-hour enum cycle (enum starts at
-# 0 */6 and stops starting programs after 270m).
+# Reads results/enum/ but never writes it and publishes only dns/<platform>,
+# so it can run while enum does; it starts halfway through each 6-hour enum
+# cycle (enum starts at 0 */6). GitHub does not start this repo's scheduled
+# runs, so scripts/trigger-workflows.sh (from a crontab) triggers it then.
 
 on:
   schedule:
-    - cron: "10 5,11,17,23 * * *"
+    - cron: "0 3,9,15,21 * * *"
   workflow_dispatch:
     inputs:
       platform:
