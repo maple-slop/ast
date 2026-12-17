@@ -214,6 +214,69 @@ func TestIsWildcard(t *testing.T) {
 	if parent("example.com") != "" || parent("a.example.com") != "example.com" {
 		t.Error("parent")
 	}
+	if baseZone("a.b.example.com") != "example.com" || baseZone("a.b.example.co.uk") != "example.co.uk" {
+		t.Error("baseZone")
+	}
+}
+
+func TestIsWildcardRotatingPoolCNAMEFirstAndAAAA(t *testing.T) {
+	w := &wildcard{
+		ips:    map[string]bool{"1.1.1.1": true, "1.1.1.2": true, "1.1.1.3": true},
+		cnames: map[string]bool{"edge.example": true, "nlb-1.cloud.example": true},
+	}
+	cases := []struct {
+		name string
+		r    Record
+		want bool
+	}{
+		// Rotating multi-IP pool: 3 of 4 IPs overlap the wildcard pool.
+		{"rotating-pool", Record{A: []string{"1.1.1.1", "1.1.1.2", "1.1.1.3", "1.1.1.9"}}, true},
+		// Only 1 of 3 IPs overlaps: must NOT flag.
+		{"single-overlap-in-3", Record{A: []string{"1.1.1.1", "8.8.8.8", "9.9.9.9"}}, false},
+		// CNAME[0] matches wildcard even when downstream hop rotates to nlb-2.
+		{"cname-first-hop", Record{A: []string{"7.7.7.7"}, CNAME: []string{"edge.example", "nlb-2.cloud.example"}}, true},
+		// A matches wildcard even when AAAA was not seen in the probe.
+		{"a-matches-extra-aaaa", Record{A: []string{"1.1.1.1"}, AAAA: []string{"2001:db8::1"}}, true},
+		// Pure AAAA record matching wildcard pool.
+		{"aaaa-only", Record{AAAA: []string{"2001:db8::1"}}, false},
+	}
+	for _, c := range cases {
+		if got := isWildcard(c.r, w); got != c.want {
+			t.Errorf("%s: isWildcard(%+v) = %v, want %v", c.name, c.r, got, c.want)
+		}
+	}
+}
+
+func TestRunAncestorWildcardFallback(t *testing.T) {
+	root := t.TempDir()
+	enum, out := filepath.Join(root, "enum"), filepath.Join(root, "dns")
+	writeHosts(t, enum, "h1", "p",
+		"0.1.2.3.rdns.example.com",
+		"api.sub.example.com",
+	)
+	// Simulate deep sub-zone probe timing out / returning nothing while the
+	// base zone (*.example.com) answers with the wildcard IP.
+	resolve := func(_ context.Context, hosts []string) (map[string]Record, error) {
+		res := map[string]Record{}
+		for _, h := range hosts {
+			switch {
+			case h == "0.1.2.3.rdns.example.com":
+				res[h] = Record{Host: h, A: []string{"198.51.100.5"}}
+			case h == "api.sub.example.com":
+				res[h] = Record{Host: h, A: []string{"203.0.113.9"}}
+			case strings.HasPrefix(h, "wc-") && strings.Count(h, ".") == 2 && strings.HasSuffix(h, ".example.com"):
+				res[h] = Record{Host: h, A: []string{"198.51.100.5"}}
+			}
+		}
+		return res, nil
+	}
+	if _, err := Run(context.Background(), Config{EnumDir: enum, OutDir: out, Resolve: resolve}); err != nil {
+		t.Fatal(err)
+	}
+	got := readLines(t, filepath.Join(out, "h1", "p", "resolved.txt"))
+	if strings.Join(got, ",") != "api.sub.example.com" {
+		t.Fatalf("resolved = %v, want only api.sub.example.com", got)
+	}
 }
 
 func TestRunResumesLargeProgramAcrossRuns(t *testing.T) {

@@ -4,7 +4,7 @@
 Sources (truth = this repo + optional private/results/):
   <root>/platforms/*.json          program scopes (URL / WILDCARD / API entries)
   <root>/enum/<plat>/<handle>/hostnames.txt   enumerated subdomains (optional, --enum)
-  <root>/dns/<plat>/<handle>/resolved.txt     hosts that resolved at the last `assets dns` run (--resolved)
+  <root>/dns/<plat>/<handle>/dns.jsonl        DNS snapshot records (A/AAAA/CNAME/wildcard; falls back to resolved.txt)
 
 What it fixes compared to `cat **/hostnames.txt`:
   * drops garbage lines (Bugcrowd redactions "████", prose, IPs, invalid hostnames)
@@ -13,6 +13,9 @@ What it fixes compared to `cat **/hostnames.txt`:
   * expands scope syntax: (a|b) {a,b} [a | b] [.opt]  comma lists, "and all subdomains"
   * expands regional-TLD wildcards (example.*, *.example.*, example.<country>) using a TLD list
     (optionally DNS-filtered with --resolve)
+  * filters enumerated noise by default: IP-mapped/rDNS/nip.io-style hosts, auto-generated UUID/hex
+    subdomains, leaked wildcards, private/non-global-IP-only hosts (--keep-private-ip), and caps
+    numbered server fleets to 20 per pattern (--max-per-pattern; disable all noise filters with --keep-noise)
 
 Output: one item per line, deduplicated, sorted. No protocol / path normalisation.
 
@@ -28,7 +31,9 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import collections
 import concurrent.futures
+import fnmatch
 import glob
 import ipaddress
 import json
@@ -123,6 +128,15 @@ def read_data(path: str) -> str:
             return _zstd_decompress(fh.read()).decode("utf-8", errors="replace")
     with open(path, encoding="utf-8", errors="replace") as fh:
         return fh.read()
+
+
+def read_data_many(paths: list[str]) -> dict[str, str]:
+    """Read many data files concurrently (speeds up zstd subprocess fallback)."""
+    if not paths:
+        return {}
+    workers = min(16, len(paths), max(4, (os.cpu_count() or 4) * 2))
+    with concurrent.futures.ThreadPoolExecutor(workers) as ex:
+        return dict(zip(paths, ex.map(read_data, paths)))
 
 
 def data_glob(pattern: str) -> list[str]:
@@ -342,6 +356,350 @@ def load_programs(
     return progs
 
 
+# ----------------------------------------------------------------------------- noise filtering
+
+# Known IP-reflection / reverse-DNS suffixes (like nip.io).
+IP_REFLECTION_SUFFIXES = (
+    "nip.io", "sslip.io", "xip.io", "localtest.me", "lvh.me", "vcap.me",
+    "in-addr.arpa", "ip6.arpa",
+)
+
+# Strict rDNS labels where >=2 preceding numeric octet labels (e.g. x.41.54.45.rdns.*)
+# always indicate an rDNS zone even when the leftmost label is malformed.
+STRICT_RDNS_LABELS = {"rdns", "rev", "ptr", "in-addr", "ip6"}
+
+# Subdomain labels strongly associated with reverse-DNS / dynamic ISP / IP-mapping zones.
+RDNS_ZONE_LABELS = STRICT_RDNS_LABELS | {
+    "customers", "cust",
+    "dhcp", "dyn", "dynamic", "static", "pool", "broadband",
+    "dsl", "adsl", "vdsl", "cable", "fiber", "ppp", "dialup",
+    "nip", "sslip", "xip",
+}
+
+NUM_RE = re.compile(r"\d+")
+OCTET_PAIR_RE = re.compile(r"(?<![0-9])(\d{1,3})[-._](\d{1,3})(?![0-9])")
+IPV4_4OCT_RE = re.compile(r"(?<![0-9])(\d{1,3})[-._](\d{1,3})[-._](\d{1,3})[-._](\d{1,3})(?![0-9])")
+BARE_IPV4_LABEL_RE = re.compile(
+    r"^(?:(?:ip|host|static|dyn|dynamic|dhcp|pool|mob|vip|cdn|nat|ppp|dsl|cable|adsl|vdsl|"
+    r"cust|client|node|srv|server|mail|smtp|mx|out|ec2|s|c|a|h|r|u)[-_]?)?"
+    r"(\d{1,3})[-._](\d{1,3})[-._](\d{1,3})[-._](\d{1,3})$"
+)
+BARE_2OCT_LABEL_RE = re.compile(
+    r"^(?:(?:ip|mail|smtp|mx|out|dhcp|dyn|static|nat|host|node|pool|cust|client|cdma|ppp|"
+    r"dsl|pc|mob|vip|rev|rdns|ptr|s|a|c|h)[-_]?)?"
+    r"(\d{1,3})[-._](\d{1,3})$"
+)
+UUID_RE = re.compile(r"(?:^|[-._])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:$|[-._])")
+HEX_ID_RE = re.compile(r"(?:^|[-._])(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{16,}(?:$|[-._])")
+DIGITS_RE = re.compile(r"\d+")
+
+DEFAULT_MAX_PER_PATTERN = 20
+
+
+def parent_zone(host: str) -> str:
+    """Return host one label up, or '' if that would be a bare TLD."""
+    i = host.find(".")
+    if i < 0:
+        return ""
+    p = host[i + 1:]
+    return p if "." in p else ""
+
+
+def base_zone(host: str) -> str:
+    """Return the registrable-ish 2-label (or 3-label for ccSLDs like co.uk) suffix."""
+    parts = host.split(".")
+    if len(parts) <= 2:
+        return host
+    if len(parts[-1]) == 2 and len(parts[-2]) <= 3 and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def subdomain_part(host: str) -> str:
+    """Return the labels to the left of base_zone(host), or '' if host is an apex."""
+    bz = base_zone(host)
+    if host == bz or not host.endswith("." + bz):
+        return ""
+    return host[: -(len(bz) + 1)]
+
+
+def is_global_ip(addr: str) -> bool:
+    try:
+        return ipaddress.ip_address(addr).is_global
+    except ValueError:
+        return False
+
+
+def has_only_non_global_ips(rec: dict | None) -> bool:
+    if not rec:
+        return False
+    ips = (rec.get("a") or []) + (rec.get("aaaa") or [])
+    return bool(ips) and not any(is_global_ip(ip) for ip in ips)
+
+
+def matches_wildcard_ips(ips: list[str], pool: set[str]) -> bool:
+    if not ips or not pool:
+        return False
+    matched = sum(1 for ip in ips if ip in pool)
+    if matched == len(ips):
+        return True
+    return len(ips) >= 3 and matched >= 2 and matched * 2 >= len(ips)
+
+
+def is_leaked_wildcard(host: str, rec: dict | None, wc_zones: dict[str, tuple[set[str], set[str]]]) -> bool:
+    """Check whether a non-wildcard DNS record actually matches a known wildcard
+    pool/CNAME on its parent or an ancestor zone."""
+    if not rec or not wc_zones:
+        return False
+    cnames = rec.get("cname") or []
+    ips_a = rec.get("a") or []
+    ips_aaaa = rec.get("aaaa") or []
+    z = parent_zone(host)
+    while z:
+        wc = wc_zones.get(z)
+        if wc is not None:
+            wc_ips, wc_cnames = wc
+            if cnames and (cnames[0] in wc_cnames or cnames[-1] in wc_cnames):
+                return True
+            if ips_a:
+                if matches_wildcard_ips(ips_a, wc_ips):
+                    return True
+            elif ips_aaaa:
+                if matches_wildcard_ips(ips_aaaa, wc_ips):
+                    return True
+        z = parent_zone(z)
+    return False
+
+
+def _valid_ipv4_octets(groups: tuple[str, ...]) -> bool:
+    return all(0 <= int(g) <= 255 for g in groups)
+
+
+def ip_mapping_kind(host: str, rec: dict | None) -> str | None:
+    """Classify IP-to-domain / rDNS / nip.io-style hosts.
+
+    Returns:
+      'exact'  for high-confidence matches (reflection suffix, 4-oct/3-oct/hex/IPv6
+               matching resolved IP, or syntactic rDNS IPv4),
+      '2oct'   when the subdomain embeds the last 2 octets of its resolved IPv4
+               (caller applies zone-cluster or bare-label confirmation),
+      None     otherwise.
+    """
+    for sfx in IP_REFLECTION_SUFFIXES:
+        if host == sfx or host.endswith("." + sfx):
+            return "exact"
+
+    sub = subdomain_part(host)
+    if not sub:
+        return None
+
+    nums = [int(x) for x in NUM_RE.findall(sub) if len(x) <= 3]
+    pairs: set[tuple[int, int]] | None = None
+    has_2oct = False
+
+    if rec:
+        for ip in rec.get("a") or ():
+            parts = ip.split(".")
+            if len(parts) != 4:
+                continue
+            try:
+                a, b, c, d = (int(x) for x in parts)
+            except ValueError:
+                continue
+            # 1. Full 4-octet IPv4 (forward or reversed)
+            if len(nums) >= 4:
+                for i in range(len(nums) - 3):
+                    sl = nums[i : i + 4]
+                    if sl == [a, b, c, d] or sl == [d, c, b, a]:
+                        return "exact"
+            # 2. Zero-padded 12-digit IPv4
+            if f"{a:03d}{b:03d}{c:03d}{d:03d}" in sub:
+                return "exact"
+            # 3. 8-hex IPv4 (forward or reversed), left-bounded against hex
+            for hx in (f"{a:02x}{b:02x}{c:02x}{d:02x}", f"{d:02x}{c:02x}{b:02x}{a:02x}"):
+                idx = sub.find(hx)
+                while idx != -1:
+                    if idx == 0 or sub[idx - 1] not in "0123456789abcdef":
+                        return "exact"
+                    idx = sub.find(hx, idx + 1)
+            # 4. Last 3 octets (forward or reversed)
+            if len(nums) >= 3:
+                for i in range(len(nums) - 2):
+                    sl = nums[i : i + 3]
+                    if sl == [b, c, d] or sl == [d, c, b]:
+                        return "exact"
+            # 5. Last 2 octets (forward or reversed) with explicit separator
+            if not has_2oct and len(nums) >= 2:
+                if pairs is None:
+                    pairs = {
+                        (int(m.group(1)), int(m.group(2)))
+                        for m in OCTET_PAIR_RE.finditer(sub)
+                        if int(m.group(1)) <= 255 and int(m.group(2)) <= 255
+                    }
+                if (c, d) in pairs or (d, c) in pairs:
+                    has_2oct = True
+
+        aaaa_list = rec.get("aaaa") or ()
+        if aaaa_list and len(sub) >= 16:
+            compact = sub.replace("-", "").replace(".", "").replace("_", "")
+            if len(compact) >= 16:
+                for aaaa in aaaa_list:
+                    try:
+                        full = ipaddress.IPv6Address(aaaa).exploded.replace(":", "")
+                    except ValueError:
+                        continue
+                    if full in compact or full[-16:] in compact:
+                        return "exact"
+
+    # Syntactic fallback (works without dns.jsonl or when an rDNS name resolves to a proxy IP)
+    sub_labels = sub.split(".")
+    lbl0 = sub_labels[0]
+    m_bare = BARE_IPV4_LABEL_RE.match(lbl0)
+    if m_bare and _valid_ipv4_octets(m_bare.groups()) and int(m_bare.group(1)) >= 1:
+        return "exact"
+
+    if any(l in RDNS_ZONE_LABELS for l in sub_labels):
+        for m in IPV4_4OCT_RE.finditer(sub):
+            if _valid_ipv4_octets(m.groups()):
+                return "exact"
+        for i, l in enumerate(sub_labels):
+            if l in STRICT_RDNS_LABELS and i >= 2:
+                prev2 = sub_labels[i - 2 : i]
+                if all(p.isdigit() and int(p) <= 255 for p in prev2):
+                    return "exact"
+
+    if has_2oct and not UUID_RE.search(sub) and not HEX_ID_RE.search(sub):
+        return "2oct"
+    return None
+
+
+def is_generated_id(host: str) -> bool:
+    """True when the subdomain contains a canonical UUID or a delimited >=16-char mixed hex hash."""
+    sub = subdomain_part(host)
+    if not sub:
+        return False
+    return bool(UUID_RE.search(sub) or HEX_ID_RE.search(sub))
+
+
+def pattern_skeleton(host: str) -> tuple[str, str] | None:
+    """Return (parent_zone, digit-normalized leftmost label) if the leftmost label has digits."""
+    p = parent_zone(host)
+    if not p:
+        return None
+    lbl0 = host.split(".", 1)[0]
+    if not DIGITS_RE.search(lbl0):
+        return None
+    return p, DIGITS_RE.sub("<N>", lbl0)
+
+
+def load_exclude_patterns(paths: list[str] | None) -> list[tuple[str, re.Pattern | None]]:
+    """Load glob patterns from --exclude-file(s). Each entry is (glob, optional_regex)."""
+    pats: list[tuple[str, re.Pattern | None]] = []
+    for path in paths or ():
+        with open(path, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip().lower()
+                if not line or line.startswith("#"):
+                    continue
+                rx = pattern_regex(line, False) if PAT_RE.match(line) else None
+                pats.append((line, rx))
+    return pats
+
+
+def matches_exclude(host: str, pats: list[tuple[str, re.Pattern | None]]) -> bool:
+    for glob_pat, rx in pats:
+        if rx is not None:
+            if rx.match(host):
+                return True
+        elif fnmatch.fnmatchcase(host, glob_pat):
+            return True
+    return False
+
+
+def filter_hosts(
+    out: dict[str, dict],
+    dns_records: dict[str, dict] | None = None,
+    wc_zones: dict[str, tuple[set[str], set[str]]] | None = None,
+    *,
+    keep_noise: bool = False,
+    keep_private_ip: bool = False,
+    max_per_pattern: int = DEFAULT_MAX_PER_PATTERN,
+    exclude_patterns: list[tuple[str, re.Pattern | None]] | None = None,
+) -> collections.Counter:
+    """Filter compiled hosts in-place and return counts dropped by reason.
+
+    Explicit concrete scope entries ('scope' in entry['src']) are exempt from
+    heuristic noise filters (leaked-wildcard, ip-mapped, generated-id, pattern-cap).
+    """
+    dropped: collections.Counter = collections.Counter()
+    dns_records = dns_records or {}
+    wc_zones = wc_zones or {}
+
+    if exclude_patterns:
+        for h in [h for h in out if matches_exclude(h, exclude_patterns)]:
+            del out[h]
+            dropped["excluded"] += 1
+
+    if not keep_private_ip and dns_records:
+        for h in [h for h in out if has_only_non_global_ips(dns_records.get(h))]:
+            del out[h]
+            dropped["private-ip"] += 1
+
+    if keep_noise:
+        return dropped
+
+    # 1. Retroactive leaked-wildcard cleanup, exact IP-mapped, and generated-ID checks
+    cand_2oct: dict[str, list[str]] = collections.defaultdict(list)
+    for h in list(out):
+        if "scope" in out[h]["src"]:
+            continue
+        rec = dns_records.get(h)
+        if wc_zones and is_leaked_wildcard(h, rec, wc_zones):
+            del out[h]
+            dropped["leaked-wildcard"] += 1
+            continue
+        kind = ip_mapping_kind(h, rec)
+        if kind == "exact":
+            del out[h]
+            dropped["ip-mapped"] += 1
+            continue
+        if is_generated_id(h):
+            del out[h]
+            dropped["generated-id"] += 1
+            continue
+        if kind == "2oct":
+            cand_2oct[parent_zone(h)].append(h)
+
+    # 2. Confirm 2-octet partial-IP matches via zone cluster (>=2) or bare/IP-prefixed label
+    for z, hosts in cand_2oct.items():
+        if len(hosts) >= 2:
+            for h in hosts:
+                del out[h]
+                dropped["ip-mapped"] += 1
+        else:
+            h = hosts[0]
+            if BARE_2OCT_LABEL_RE.match(h.split(".", 1)[0]):
+                del out[h]
+                dropped["ip-mapped"] += 1
+
+    # 3. Cap numbered server-fleet patterns (e.g. server1000..4114.example.com)
+    if max_per_pattern > 0:
+        buckets: dict[tuple[str, str], list[str]] = collections.defaultdict(list)
+        for h in sorted(out):
+            if "scope" in out[h]["src"]:
+                continue
+            sk = pattern_skeleton(h)
+            if sk is not None:
+                buckets[sk].append(h)
+        for hosts in buckets.values():
+            if len(hosts) > max_per_pattern:
+                for h in hosts[max_per_pattern:]:
+                    del out[h]
+                    dropped["pattern-cap"] += 1
+
+    return dropped
+
+
 # ----------------------------------------------------------------------------- main
 
 def load_tlds(path: str | None) -> list[str]:
@@ -350,27 +708,105 @@ def load_tlds(path: str | None) -> list[str]:
     return [l.strip().lower().lstrip(".") for l in open(path) if l.strip() and not l.startswith("#")]
 
 
-def load_resolved(roots: list[tuple[Path, bool]] | None = None) -> tuple[set[str], set[str]]:
-    """Hosts in any <root>/dns/<plat>/<dir>/resolved.txt, and the programs that have a snapshot."""
+def load_dns_snapshots(
+    roots: list[tuple[Path, bool]] | None = None,
+) -> tuple[dict[str, dict], set[str], dict[str, tuple[set[str], set[str]]]]:
+    """Read <root>/dns/<plat>/<dir>/dns.jsonl (falling back to resolved.txt).
+
+    Returns:
+      records   non-wildcard resolved host -> {'a': [...], 'aaaa': [...], 'cname': [...]}
+      progs     set of '<plat>/<handle>' that have a DNS snapshot
+      wc_zones  parent zone -> (wildcard_ips, wildcard_cnames) observed in dns.jsonl
+    """
     if roots is None:
         roots = resolve_roots()
-    live, progs = set(), set()
+
+    jsonl_entries: list[tuple[Path, str, str, str]] = []
+    txt_entries: list[tuple[Path, str, str, str]] = []
+    meta_paths: list[str] = []
+    seen_dirs: set[tuple[Path, str, str]] = set()
+
     for root, _ in roots:
+        for f, plat, handle in program_files(root / "dns", "dns.jsonl"):
+            jsonl_entries.append((root, f, plat, handle))
+            seen_dirs.add((root, plat, handle))
+            meta = str(root / "enum" / plat / handle / "meta.json")
+            if data_exists(meta):
+                meta_paths.append(meta)
         for f, plat, handle in program_files(root / "dns", "resolved.txt"):
-            meta = root / "enum" / plat / handle / "meta.json"
-            if data_exists(str(meta)):
-                handle = json.loads(read_data(str(meta))).get("handle", handle)
-            progs.add(f"{plat}/{handle}")
-            live.update(l.strip() for l in read_data(f).splitlines() if l.strip())
-    return live, progs
+            if (root, plat, handle) in seen_dirs:
+                continue
+            txt_entries.append((root, f, plat, handle))
+            meta = str(root / "enum" / plat / handle / "meta.json")
+            if data_exists(meta):
+                meta_paths.append(meta)
+
+    to_read = [e[1] for e in jsonl_entries] + [e[1] for e in txt_entries] + list(set(meta_paths))
+    contents = read_data_many(to_read)
+
+    records: dict[str, dict] = {}
+    progs: set[str] = set()
+    wc_zones: dict[str, tuple[set[str], set[str]]] = {}
+
+    def resolved_handle(root: Path, plat: str, handle: str) -> str:
+        meta = str(root / "enum" / plat / handle / "meta.json")
+        raw = contents.get(meta)
+        if raw:
+            return json.loads(raw).get("handle", handle)
+        return handle
+
+    for root, f, plat, handle in jsonl_entries:
+        progs.add(f"{plat}/{resolved_handle(root, plat, handle)}")
+        for line in contents[f].splitlines():
+            if not line:
+                continue
+            r = json.loads(line)
+            h = (r.get("host") or "").strip().lower().rstrip(".")
+            if not h:
+                continue
+            if r.get("wildcard"):
+                z = parent_zone(h)
+                if z:
+                    wc_ips, wc_cnames = wc_zones.setdefault(z, (set(), set()))
+                    wc_ips.update(r.get("a") or ())
+                    wc_ips.update(r.get("aaaa") or ())
+                    cnames = r.get("cname") or ()
+                    if cnames:
+                        wc_cnames.add(cnames[0])
+                        wc_cnames.add(cnames[-1])
+            else:
+                prev = records.get(h)
+                if prev is None or (not prev.get("a") and r.get("a")):
+                    records[h] = {
+                        "a": r.get("a") or [],
+                        "aaaa": r.get("aaaa") or [],
+                        "cname": r.get("cname") or [],
+                    }
+
+    for root, f, plat, handle in txt_entries:
+        progs.add(f"{plat}/{resolved_handle(root, plat, handle)}")
+        for line in contents[f].splitlines():
+            h = line.strip().lower().rstrip(".")
+            if h and h not in records:
+                records[h] = {}
+
+    return records, progs, wc_zones
 
 
-def resolves(host: str) -> bool:
+def load_resolved(roots: list[tuple[Path, bool]] | None = None) -> tuple[set[str], set[str]]:
+    """Hosts in any <root>/dns/<plat>/<dir>/ (dns.jsonl / resolved.txt), and programs with a snapshot."""
+    records, progs, _ = load_dns_snapshots(roots)
+    return set(records), progs
+
+
+def resolves(host: str, require_global: bool = True) -> bool:
     try:
-        socket.getaddrinfo(host, None)
-        return True
+        infos = socket.getaddrinfo(host, None)
     except OSError:
         return False
+    if not require_global:
+        return bool(infos)
+    return any(is_global_ip(ai[4][0]) for ai in infos)
 
 
 def main() -> int:
@@ -385,6 +821,14 @@ def main() -> int:
     ap.add_argument("--no-enum", action="store_true", help="don't add hosts from results/enum/*/hostnames.txt")
     ap.add_argument("--keep-shared", action="store_true",
                     help="keep shared-platform hosts (github.com, npmjs.com, app stores…) from path-only scopes")
+    ap.add_argument("--keep-noise", action="store_true",
+                    help="keep IP-mapped/rDNS hosts, auto-generated UUID/hex subdomains, leaked wildcards, and uncapped numbered fleets")
+    ap.add_argument("--keep-private-ip", action="store_true",
+                    help="keep hosts that resolve only to non-global/private IPs (RFC1918, loopback, CGNAT, link-local)")
+    ap.add_argument("--max-per-pattern", type=int, default=DEFAULT_MAX_PER_PATTERN,
+                    help=f"cap enumerated numbered server fleets per (zone, template) to N hosts (default: {DEFAULT_MAX_PER_PATTERN}; 0 = unlimited)")
+    ap.add_argument("--exclude-file", action="append",
+                    help="file with glob patterns to exclude (one per line, # comments); repeatable")
     ap.add_argument("--tlds", help="file with TLDs (one per line) to expand regional wildcards like example.*")
     ap.add_argument("--no-tld-expand", action="store_true", help="don't expand example.* into example.<tld>")
     ap.add_argument("--resolve", action="store_true", help="drop TLD-expanded hosts that don't resolve (DNS)")
@@ -456,38 +900,66 @@ def main() -> int:
                 if regional:
                     tld_expanded.add(host)
 
+    dns_records: dict[str, dict] = {}
+    wc_zones: dict[str, tuple[set[str], set[str]]] = {}
+    snapshots: set[str] = set()
+    if args.resolved and args.mode == "hosts":
+        dns_records, snapshots, wc_zones = load_dns_snapshots(roots)
+
     if args.mode == "hosts" and not args.no_enum:
+        enum_entries: list[tuple[Path, str, str, str]] = []
+        meta_paths: list[str] = []
         for root, _ in roots:
             for f, plat, handle in program_files(root / "enum", "hostnames.txt"):
-                d = os.path.dirname(f)
-                meta = os.path.join(d, "meta.json")
+                enum_entries.append((root, f, plat, handle))
+                meta = os.path.join(os.path.dirname(f), "meta.json")
                 if data_exists(meta):
-                    handle = json.loads(read_data(meta)).get("handle", handle)
-                pr = bykey.get((root, f"{plat}/{handle}"))
-                if pr is None:
-                    continue  # program filtered out or no longer listed
-                for line in read_data(f).splitlines():
-                    h = line.strip().lower().rstrip(".")
-                    if not HOST_RE.match(h):
-                        continue
-                    rules = pr.match(h)
-                    rules = [r for r in rules if not (r[4] and h in SHARED_HOSTS and not args.keep_shared)]
-                    if rules:
-                        add(h, pr, any(r[3] for r in rules), "enum")
+                    meta_paths.append(meta)
+        enum_contents = read_data_many([e[1] for e in enum_entries] + list(set(meta_paths)))
+        for root, f, plat, handle in enum_entries:
+            meta = os.path.join(os.path.dirname(f), "meta.json")
+            if meta in enum_contents:
+                handle = json.loads(enum_contents[meta]).get("handle", handle)
+            pr = bykey.get((root, f"{plat}/{handle}"))
+            if pr is None:
+                continue  # program filtered out or no longer listed
+            for line in enum_contents[f].splitlines():
+                h = line.strip().lower().rstrip(".")
+                if args.resolved and h not in dns_records:
+                    continue
+                if not HOST_RE.match(h):
+                    continue
+                rules = pr.match(h)
+                rules = [r for r in rules if not (r[4] and h in SHARED_HOSTS and not args.keep_shared)]
+                if rules:
+                    add(h, pr, any(r[3] for r in rules), "enum")
 
     if args.resolved and args.mode == "hosts":
-        live, snapshots = load_resolved(roots)
         missing = sorted({k for e in out.values() for k in e["progs"]} - snapshots)
         if missing:
             print(f"[compile_scope] --resolved: {len(missing)} programs have no DNS snapshot yet; "
                   f"their hosts are kept only if another program's snapshot has them", file=sys.stderr)
-        for h in [h for h in out if h not in live and h not in tld_expanded]:
+        for h in [h for h in out if h not in dns_records and h not in tld_expanded]:
             del out[h]
+
+    dropped: collections.Counter = collections.Counter()
+    if args.mode == "hosts":
+        excl_pats = load_exclude_patterns(args.exclude_file)
+        dropped = filter_hosts(
+            out,
+            dns_records=dns_records,
+            wc_zones=wc_zones,
+            keep_noise=args.keep_noise,
+            keep_private_ip=args.keep_private_ip,
+            max_per_pattern=max(0, args.max_per_pattern),
+            exclude_patterns=excl_pats,
+        )
 
     if args.resolve and tld_expanded:
         cand = [h for h in tld_expanded if h in out and out[h]["src"] == {"scope"}]
+        req_global = not args.keep_private_ip
         with concurrent.futures.ThreadPoolExecutor(64) as ex:
-            for h, ok in zip(cand, ex.map(resolves, cand)):
+            for h, ok in zip(cand, ex.map(lambda host: resolves(host, require_global=req_global), cand)):
                 if not ok:
                     del out[h]
 
@@ -500,7 +972,11 @@ def main() -> int:
                 print(item)
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-    print(f"[compile_scope] {len(out)} items ({args.mode})", file=sys.stderr)
+    summary = f"[compile_scope] {len(out)} items ({args.mode})"
+    if dropped:
+        parts = ", ".join(f"{dropped[k]} {k}" for k in sorted(dropped))
+        summary += f" [dropped: {parts}]"
+    print(summary, file=sys.stderr)
     return 0
 
 
