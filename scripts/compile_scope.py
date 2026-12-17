@@ -14,8 +14,9 @@ What it fixes compared to `cat **/hostnames.txt`:
   * expands regional-TLD wildcards (example.*, *.example.*, example.<country>) using a TLD list
     (optionally DNS-filtered with --resolve)
   * filters enumerated noise by default: IP-mapped/rDNS/nip.io-style hosts, auto-generated UUID/hex
-    subdomains, leaked wildcards, private/non-global-IP-only hosts (--keep-private-ip), and caps
-    numbered server fleets to 20 per pattern (--max-per-pattern; disable all noise filters with --keep-noise)
+    subdomains, leaked wildcards, private/non-global-IP-only hosts (--keep-private-ip), fixed
+    blacklist rules (scripts/scope_blacklist.txt, disable with --no-blacklist), and caps numbered
+    server fleets to 20 per pattern (--max-per-pattern; disable all noise filters with --keep-noise)
 
 Output: one item per line, deduplicated, sorted. No protocol / path normalisation.
 
@@ -47,6 +48,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ROOT = REPO_ROOT / "results"
 PRIVATE_ROOT = REPO_ROOT / "private" / "results"
+DEFAULT_BLACKLIST = Path(__file__).resolve().parent / "scope_blacklist.txt"
+PRIVATE_BLACKLIST = REPO_ROOT / "private" / "scope_blacklist.txt"
 WEB_TYPES = {"URL", "WILDCARD", "API"}
 
 
@@ -592,28 +595,45 @@ def pattern_skeleton(host: str) -> tuple[str, str] | None:
     return p, DIGITS_RE.sub("<N>", lbl0)
 
 
-def load_exclude_patterns(paths: list[str] | None) -> list[tuple[str, re.Pattern | None]]:
-    """Load glob patterns from --exclude-file(s). Each entry is (glob, optional_regex)."""
-    pats: list[tuple[str, re.Pattern | None]] = []
+def resolve_blacklist_paths(public_only: bool = False) -> list[str]:
+    """Return default blacklist file paths that exist on disk."""
+    paths: list[str] = []
+    if DEFAULT_BLACKLIST.is_file():
+        paths.append(str(DEFAULT_BLACKLIST))
+    if not public_only and PRIVATE_BLACKLIST.is_file():
+        paths.append(str(PRIVATE_BLACKLIST))
+    return paths
+
+
+def load_exclude_patterns(paths: list[str] | None) -> list[re.Pattern]:
+    """Load glob / re:<regex> patterns from blacklist/exclude files as batched compiled regexes.
+
+    Lines are case-insensitive; blank lines and '#' comments (full-line or inline) are ignored.
+    Globs use fnmatch semantics ('*' matches across dots).
+    """
+    regex_parts: list[str] = []
     for path in paths or ():
         with open(path, encoding="utf-8") as fh:
             for raw in fh:
-                line = raw.strip().lower()
-                if not line or line.startswith("#"):
+                line = raw.split("#", 1)[0].strip()
+                if not line:
                     continue
-                rx = pattern_regex(line, False) if PAT_RE.match(line) else None
-                pats.append((line, rx))
-    return pats
+                if line.lower().startswith("re:"):
+                    expr = line[3:].strip()
+                    if expr:
+                        regex_parts.append(f"(?:\\A(?:{expr})\\Z)")
+                else:
+                    regex_parts.append(fnmatch.translate(line.lower()))
+    # Batch patterns into combined regexes for fast matching over 100k+ hosts.
+    batch_size = 50
+    return [
+        re.compile("|".join(regex_parts[i : i + batch_size]), re.I)
+        for i in range(0, len(regex_parts), batch_size)
+    ]
 
 
-def matches_exclude(host: str, pats: list[tuple[str, re.Pattern | None]]) -> bool:
-    for glob_pat, rx in pats:
-        if rx is not None:
-            if rx.match(host):
-                return True
-        elif fnmatch.fnmatchcase(host, glob_pat):
-            return True
-    return False
+def matches_exclude(host: str, pats: list[re.Pattern]) -> bool:
+    return any(rx.match(host) is not None for rx in pats)
 
 
 def filter_hosts(
@@ -624,7 +644,8 @@ def filter_hosts(
     keep_noise: bool = False,
     keep_private_ip: bool = False,
     max_per_pattern: int = DEFAULT_MAX_PER_PATTERN,
-    exclude_patterns: list[tuple[str, re.Pattern | None]] | None = None,
+    blacklist_patterns: list[re.Pattern] | None = None,
+    exclude_patterns: list[re.Pattern] | None = None,
 ) -> collections.Counter:
     """Filter compiled hosts in-place and return counts dropped by reason.
 
@@ -647,6 +668,11 @@ def filter_hosts(
 
     if keep_noise:
         return dropped
+
+    if blacklist_patterns:
+        for h in [h for h in out if matches_exclude(h, blacklist_patterns)]:
+            del out[h]
+            dropped["blacklisted"] += 1
 
     # 1. Retroactive leaked-wildcard cleanup, exact IP-mapped, and generated-ID checks
     cand_2oct: dict[str, list[str]] = collections.defaultdict(list)
@@ -822,13 +848,15 @@ def main() -> int:
     ap.add_argument("--keep-shared", action="store_true",
                     help="keep shared-platform hosts (github.com, npmjs.com, app stores…) from path-only scopes")
     ap.add_argument("--keep-noise", action="store_true",
-                    help="keep IP-mapped/rDNS hosts, auto-generated UUID/hex subdomains, leaked wildcards, and uncapped numbered fleets")
+                    help="keep IP-mapped/rDNS hosts, auto-generated UUID/hex subdomains, leaked wildcards, default blacklist, and uncapped numbered fleets")
+    ap.add_argument("--no-blacklist", action="store_true",
+                    help="do not apply the default blacklist file (scripts/scope_blacklist.txt)")
     ap.add_argument("--keep-private-ip", action="store_true",
                     help="keep hosts that resolve only to non-global/private IPs (RFC1918, loopback, CGNAT, link-local)")
     ap.add_argument("--max-per-pattern", type=int, default=DEFAULT_MAX_PER_PATTERN,
                     help=f"cap enumerated numbered server fleets per (zone, template) to N hosts (default: {DEFAULT_MAX_PER_PATTERN}; 0 = unlimited)")
     ap.add_argument("--exclude-file", action="append",
-                    help="file with glob patterns to exclude (one per line, # comments); repeatable")
+                    help="extra file with glob or re:<regex> patterns to exclude (one per line, # comments); repeatable")
     ap.add_argument("--tlds", help="file with TLDs (one per line) to expand regional wildcards like example.*")
     ap.add_argument("--no-tld-expand", action="store_true", help="don't expand example.* into example.<tld>")
     ap.add_argument("--resolve", action="store_true", help="drop TLD-expanded hosts that don't resolve (DNS)")
@@ -944,6 +972,7 @@ def main() -> int:
 
     dropped: collections.Counter = collections.Counter()
     if args.mode == "hosts":
+        bl_pats = [] if (args.no_blacklist or args.keep_noise) else load_exclude_patterns(resolve_blacklist_paths(args.public_only))
         excl_pats = load_exclude_patterns(args.exclude_file)
         dropped = filter_hosts(
             out,
@@ -952,6 +981,7 @@ def main() -> int:
             keep_noise=args.keep_noise,
             keep_private_ip=args.keep_private_ip,
             max_per_pattern=max(0, args.max_per_pattern),
+            blacklist_patterns=bl_pats,
             exclude_patterns=excl_pats,
         )
 

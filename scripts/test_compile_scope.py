@@ -218,6 +218,50 @@ class TestLeakedWildcardAndFilterHosts(unittest.TestCase):
             self.assertIn("example.com", wc_zones)
             self.assertIn("1.2.3.4", wc_zones["example.com"][0])
 
+    def test_default_blacklist_file_and_syntax(self):
+        pats = cs.load_exclude_patterns([str(cs.DEFAULT_BLACKLIST)])
+        self.assertTrue(pats)
+        # Should match blacklisted noise
+        for noisy in (
+            "webproxy.idsru4ru.push-center-sandbox-dev.v.dlx-mobileminio3.ep-idsru-hd-mobile-retail-baume-et-mercier-ext-api-itg.mercaripost.tesvtmng2dev.ezviz7.com",
+            "0-server.sslproxy.gatewayvv1.civ.hicloudcam.com",
+            "000077bc-0ce1-467c-a712-21515bea8240.unifi-hosting.ui.com",
+            "ipv4-c001-abe001-penteledata-isp.1.oca.nflxvideo.net",
+            "012au.ftp.infomaniak.com",
+            "ae-dxb-as15412-client.anchors.atlas.ripe.net",
+            "10.webproxy.idc-lorien.canva.cn",
+            "1.2.3.4.nip.io",
+        ):
+            self.assertTrue(cs.matches_exclude(noisy, pats), noisy)
+        # Must NOT match real sibling/unrelated hosts
+        for clean in (
+            "api.ezviz7.com",
+            "www.netflix.com",
+            "unifi-hosting.dev.svc.ui.com",
+            "qbowebproxy.api.intuit.com",
+            "awssslproxy-authcode-flow-iad.iad.proxy.amazon.com",
+            "www.canva.cn",
+            "www.infomaniak.com",
+        ):
+            self.assertFalse(cs.matches_exclude(clean, pats), clean)
+
+    def test_exclude_inline_comments_and_regex_rules(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as tf:
+            tf.write(
+                "# full comment\n"
+                "*.foo.example.com  # inline comment\n"
+                "re:^junk-[0-9]+\\.bar\\.example\\.com$ # regex rule\n"
+            )
+            path = tf.name
+        try:
+            pats = cs.load_exclude_patterns([path])
+        finally:
+            Path(path).unlink(missing_ok=True)
+        self.assertTrue(cs.matches_exclude("a.b.foo.example.com", pats))
+        self.assertTrue(cs.matches_exclude("junk-42.bar.example.com", pats))
+        self.assertFalse(cs.matches_exclude("junk-abc.bar.example.com", pats))
+        self.assertFalse(cs.matches_exclude("foo.example.com", pats))
+
 
 if __name__ == "__main__":
     unittest.main()

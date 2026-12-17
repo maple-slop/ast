@@ -1,0 +1,45 @@
+# Fixed hostname blacklist for scripts/compile_scope.py (loaded by default in hosts mode).
+# Disable with --no-blacklist (or --keep-noise). Add extra files with --exclude-file FILE.
+# Optional local/private rules can be placed in private/scope_blacklist.txt (auto-loaded when present).
+#
+# Syntax (one rule per line, case-insensitive, # comments allowed):
+#   glob pattern   e.g. *.example.com, *webproxy*.ezviz7.com (* matches across dots)
+#   re:<regex>     full-string regular expression
+
+# --- IP-reflection / reverse-DNS services ---
+*.nip.io
+*.sslip.io
+*.xip.io
+*.localtest.me
+*.lvh.me
+*.vcap.me
+*.in-addr.arpa
+*.ip6.arpa
+
+# --- Stitched passive-DNS / GFW-poisoned junk on CN-hosted authoritative zones ---
+*adnswildcard*
+*webproxy*.ezviz7.com
+*sslproxy*.ezviz7.com
+*webproxy*.hicloudcam.com
+*sslproxy*.hicloudcam.com
+*webproxy*.hikops.com
+*sslproxy*.hikops.com
+*webproxy*.canva.cn
+*comssets*.canva.cn
+*bdjobs*.canva.cn
+*webproxy*.canva-apps.cn
+*comssets*.canva-apps.cn
+*bdjobs*.canva-apps.cn
+*vpn*.canva-apps.cn
+
+# --- High-volume per-customer / CDN-cache / probe-anchor / ISP rDNS zones ---
+*.unifi-hosting.ui.com
+*.unifi-hosting.stg.ui.com
+*.unifi-hosting.dev.ui.com
+*.1.oca.nflxvideo.net
+*.1.nflxso.net
+*.ftp.infomaniak.com
+*.anchors.atlas.ripe.net
+*.customers.ownit.se
+*.rev.vodafone.pt
+*.cust.vodafone.cz
