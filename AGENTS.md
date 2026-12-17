@@ -10,7 +10,7 @@ Guide for coding agents working in `maple-slop/ast` (the public bug bounty asset
 - **Platforms & scrapers**: `internal/platform/` (`hackerone`, `bugcrowd`, `intigriti`, `yeswehack`, `hackenproof`) + HackerOne CSV importer (`internal/platform/hackerone/csv.go`)
 - **Storage**: `internal/store/` — deterministic zstd-compressed (`*.zst`) files under `results/` (or `--results-dir`)
 - **Enumeration & DNS**: `internal/runner/`, `internal/dnscheck/`, `internal/tools/`, `internal/takeover/`
-- **Query & ops scripts**: `scripts/compile_scope.py`, `scripts/lookup.py`, `scripts/push-data.sh`, `scripts/trigger-workflows.sh`
+- **Query & ops scripts**: `scripts/compile_scope.py`, `scripts/lookup.py`, `scripts/stats.py`, `scripts/push-data.sh`, `scripts/trigger-workflows.sh`
 
 ## Data Branch & Storage Model
 
@@ -42,6 +42,7 @@ make build                          # build ./assets binary
 make fmt && make vet && make test   # format, vet, and race-tested unit tests
 make data                           # check out or refresh results/ from origin/data
 ./assets status                     # show per-platform counts and enum coverage
+scripts/stats.py                    # detailed per-platform enum/DNS completeness and gaps
 scripts/lookup.py example.com       # match host against scopes + enum data
 scripts/compile_scope.py --resolved # compile resolved in-scope hostnames
 ```
