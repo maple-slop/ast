@@ -15,8 +15,9 @@ What it fixes compared to `cat **/hostnames.txt`:
     (optionally DNS-filtered with --resolve)
   * filters enumerated noise by default: IP-mapped/rDNS/nip.io-style hosts, auto-generated UUID/hex
     subdomains, leaked wildcards, private/non-global-IP-only hosts (--keep-private-ip), fixed
-    blacklist rules (scripts/scope_blacklist.txt, disable with --no-blacklist), and caps numbered
-    server fleets to 20 per pattern (--max-per-pattern; disable all noise filters with --keep-noise)
+    blacklist rules (scripts/scope_blacklist.txt, disable with --no-blacklist), numbered server
+    fleets (--max-per-pattern, default 20), and proven HTTP-200 multi-tenant clone clusters from
+    alive.jsonl (--max-per-http-cluster, default 10; disable all noise filters with --keep-noise)
 
 Output: one item per line, deduplicated, sorted. No protocol / path normalisation.
 
@@ -38,6 +39,7 @@ import fnmatch
 import glob
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -397,6 +399,15 @@ HEX_ID_RE = re.compile(r"(?:^|[-._])(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]
 DIGITS_RE = re.compile(r"\d+")
 
 DEFAULT_MAX_PER_PATTERN = 20
+DEFAULT_MAX_PER_HTTP_CLUSTER = 10
+HTTP_CLUSTER_MIN_SIZE = 20
+HTTP_CLUSTER_MIN_SHARE = 0.40
+HTTP_CLUSTER_MIN_CL = 50
+WAF_ERROR_TITLE_RE = re.compile(
+    r"\b(?:request rejected|access denied|forbidden|blocked|error\s+\d{3}|"
+    r"not found|bad request|attention required|just a moment|checking your browser)\b",
+    re.I,
+)
 
 
 def parent_zone(host: str) -> str:
@@ -605,12 +616,34 @@ def resolve_blacklist_paths(public_only: bool = False) -> list[str]:
     return paths
 
 
-def load_exclude_patterns(paths: list[str] | None) -> list[re.Pattern]:
-    """Load glob / re:<regex> patterns from blacklist/exclude files as batched compiled regexes.
+class ExcludeMatcher:
+    """Fast matcher for glob and regex blacklist/exclude rules."""
+    __slots__ = ("suffixes", "substrings", "regexes")
+
+    def __init__(self, suffixes: tuple[str, ...], substrings: tuple[str, ...], regexes: list[re.Pattern]):
+        self.suffixes = suffixes
+        self.substrings = substrings
+        self.regexes = regexes
+
+    def __bool__(self) -> bool:
+        return bool(self.suffixes or self.substrings or self.regexes)
+
+    def match(self, host: str) -> bool:
+        if self.suffixes and host.endswith(self.suffixes):
+            return True
+        if self.substrings and any(s in host for s in self.substrings):
+            return True
+        return any(rx.match(host) is not None for rx in self.regexes)
+
+
+def load_exclude_patterns(paths: list[str] | None) -> ExcludeMatcher:
+    """Load glob / re:<regex> patterns from blacklist/exclude files.
 
     Lines are case-insensitive; blank lines and '#' comments (full-line or inline) are ignored.
     Globs use fnmatch semantics ('*' matches across dots).
     """
+    suffixes: list[str] = []
+    substrings: list[str] = []
     regex_parts: list[str] = []
     for path in paths or ():
         with open(path, encoding="utf-8") as fh:
@@ -622,18 +655,49 @@ def load_exclude_patterns(paths: list[str] | None) -> list[re.Pattern]:
                     expr = line[3:].strip()
                     if expr:
                         regex_parts.append(f"(?:\\A(?:{expr})\\Z)")
+                    continue
+                low = line.lower()
+                if low.startswith("*.") and not any(c in low[2:] for c in "*?["):
+                    suffixes.append(low[1:])  # ".example.com"
+                elif len(low) >= 3 and low.startswith("*") and low.endswith("*") and not any(c in low[1:-1] for c in "*?["):
+                    substrings.append(low[1:-1])
                 else:
-                    regex_parts.append(fnmatch.translate(line.lower()))
-    # Batch patterns into combined regexes for fast matching over 100k+ hosts.
+                    regex_parts.append(fnmatch.translate(low))
+    # Batch remaining patterns into combined regexes for fast matching over 100k+ hosts.
     batch_size = 50
-    return [
+    regexes = [
         re.compile("|".join(regex_parts[i : i + batch_size]), re.I)
         for i in range(0, len(regex_parts), batch_size)
     ]
+    return ExcludeMatcher(tuple(suffixes), tuple(substrings), regexes)
 
 
-def matches_exclude(host: str, pats: list[re.Pattern]) -> bool:
+def matches_exclude(host: str, pats: ExcludeMatcher | list[re.Pattern] | None) -> bool:
+    if not pats:
+        return False
+    if isinstance(pats, ExcludeMatcher):
+        return pats.match(host)
     return any(rx.match(host) is not None for rx in pats)
+
+
+def http_clone_fingerprint(rec: dict | None) -> tuple[str, str, tuple[str, ...], int] | None:
+    """Return a strict HTTP-200 clone fingerprint, or None if not eligible for clone capping.
+
+    Only HTTP 200 responses with content_length >= 50 and non-WAF/error titles are
+    eligible, avoiding false positives on shared WAFs, SSO redirects, and tiny API roots.
+    """
+    if not rec or rec.get("status_code") != 200:
+        return None
+    cl = rec.get("content_length") or 0
+    if cl < HTTP_CLUSTER_MIN_CL:
+        return None
+    title = (rec.get("title") or "").strip()
+    if title and WAF_ERROR_TITLE_RE.search(title):
+        return None
+    ws = (rec.get("webserver") or "").strip().lower()
+    tech = tuple(sorted(str(t).lower() for t in (rec.get("tech") or ())))
+    cl_bucket = round(math.log(cl, 1.05))
+    return (title.lower(), ws, tech, cl_bucket)
 
 
 def filter_hosts(
@@ -641,20 +705,25 @@ def filter_hosts(
     dns_records: dict[str, dict] | None = None,
     wc_zones: dict[str, tuple[set[str], set[str]]] | None = None,
     *,
+    http_records: dict[str, dict] | None = None,
     keep_noise: bool = False,
     keep_private_ip: bool = False,
     max_per_pattern: int = DEFAULT_MAX_PER_PATTERN,
-    blacklist_patterns: list[re.Pattern] | None = None,
-    exclude_patterns: list[re.Pattern] | None = None,
+    max_per_http_cluster: int = DEFAULT_MAX_PER_HTTP_CLUSTER,
+    dedup_scope_clones: bool = False,
+    blacklist_patterns: ExcludeMatcher | list[re.Pattern] | None = None,
+    exclude_patterns: ExcludeMatcher | list[re.Pattern] | None = None,
 ) -> collections.Counter:
     """Filter compiled hosts in-place and return counts dropped by reason.
 
     Explicit concrete scope entries ('scope' in entry['src']) are exempt from
-    heuristic noise filters (leaked-wildcard, ip-mapped, generated-id, pattern-cap).
+    default blacklist and heuristic noise filters (leaked-wildcard, ip-mapped,
+    generated-id, pattern-cap, and http-clone-cap unless dedup_scope_clones=True).
     """
     dropped: collections.Counter = collections.Counter()
     dns_records = dns_records or {}
     wc_zones = wc_zones or {}
+    http_records = http_records or {}
 
     if exclude_patterns:
         for h in [h for h in out if matches_exclude(h, exclude_patterns)]:
@@ -670,7 +739,7 @@ def filter_hosts(
         return dropped
 
     if blacklist_patterns:
-        for h in [h for h in out if matches_exclude(h, blacklist_patterns)]:
+        for h in [h for h in out if "scope" not in out[h]["src"] and matches_exclude(h, blacklist_patterns)]:
             del out[h]
             dropped["blacklisted"] += 1
 
@@ -722,6 +791,29 @@ def filter_hosts(
                 for h in hosts[max_per_pattern:]:
                     del out[h]
                     dropped["pattern-cap"] += 1
+
+    # 4. Cap proven HTTP-200 multi-tenant clone clusters (using alive.jsonl)
+    if max_per_http_cluster > 0 and http_records:
+        zone_alive: collections.Counter = collections.Counter()
+        clusters: dict[tuple[str, tuple[str, str, tuple[str, ...], int]], list[str]] = collections.defaultdict(list)
+        for h in sorted(out):
+            z = parent_zone(h)
+            if not z:
+                continue
+            rec = http_records.get(h)
+            if rec is None:
+                continue
+            zone_alive[z] += 1
+            if not dedup_scope_clones and "scope" in out[h]["src"]:
+                continue
+            fp = http_clone_fingerprint(rec)
+            if fp is not None:
+                clusters[(z, fp)].append(h)
+        for (z, _), hosts in clusters.items():
+            if len(hosts) >= HTTP_CLUSTER_MIN_SIZE and (len(hosts) / max(1, zone_alive[z])) >= HTTP_CLUSTER_MIN_SHARE:
+                for h in hosts[max_per_http_cluster:]:
+                    del out[h]
+                    dropped["http-clone-cap"] += 1
 
     return dropped
 
@@ -819,6 +911,86 @@ def load_dns_snapshots(
     return records, progs, wc_zones
 
 
+def _http_record_rank(rec: dict) -> tuple[int, int, int]:
+    """Prefer HTTP 200 over non-200, https over http, and larger content_length."""
+    return (
+        1 if rec.get("status_code") == 200 else 0,
+        1 if rec.get("_https") else 0,
+        rec.get("content_length") or 0,
+    )
+
+
+def load_alive_http(
+    roots: list[tuple[Path, bool]],
+    needed_progs: set[str],
+    dir_to_prog: dict[str, str] | None = None,
+) -> dict[str, dict]:
+    """Lazily read <root>/enum/<plat>/<handle>/alive.jsonl for programs in needed_progs."""
+    if not needed_progs:
+        return {}
+
+    selected_files: list[str] = []
+    unchecked: list[tuple[str, str, str]] = []
+    meta_paths: list[str] = []
+    for root, _ in roots:
+        for f, plat, handle in program_files(root / "enum", "alive.jsonl"):
+            d = os.path.dirname(f)
+            if dir_to_prog is not None and d in dir_to_prog:
+                if dir_to_prog[d] in needed_progs:
+                    selected_files.append(f)
+                continue
+            if f"{plat}/{handle}" in needed_progs:
+                selected_files.append(f)
+            elif dir_to_prog is None:
+                meta = os.path.join(d, "meta.json")
+                if data_exists(meta):
+                    unchecked.append((f, plat, handle))
+                    meta_paths.append(meta)
+
+    if unchecked:
+        meta_contents = read_data_many(list(set(meta_paths)))
+        for f, plat, handle in unchecked:
+            raw_meta = meta_contents.get(os.path.join(os.path.dirname(f), "meta.json"))
+            if raw_meta:
+                try:
+                    handle = json.loads(raw_meta).get("handle", handle)
+                except ValueError:
+                    pass
+            if f"{plat}/{handle}" in needed_progs:
+                selected_files.append(f)
+
+    if not selected_files:
+        return {}
+
+    contents = read_data_many(selected_files)
+    records: dict[str, dict] = {}
+    for f in selected_files:
+        for line in contents[f].splitlines():
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            h = (r.get("input") or r.get("host") or "").strip().lower().rstrip(".")
+            if not h:
+                continue
+            if "://" in h:
+                h = h.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0]
+            cand = {
+                "status_code": r.get("status_code") or 0,
+                "content_length": r.get("content_length") or 0,
+                "title": r.get("title") or "",
+                "webserver": r.get("webserver") or "",
+                "tech": r.get("tech") or [],
+                "_https": (r.get("url") or "").startswith("https://"),
+            }
+            prev = records.get(h)
+            if prev is None or _http_record_rank(cand) > _http_record_rank(prev):
+                records[h] = cand
+    return records
+
+
 def load_resolved(roots: list[tuple[Path, bool]] | None = None) -> tuple[set[str], set[str]]:
     """Hosts in any <root>/dns/<plat>/<dir>/ (dns.jsonl / resolved.txt), and programs with a snapshot."""
     records, progs, _ = load_dns_snapshots(roots)
@@ -855,6 +1027,10 @@ def main() -> int:
                     help="keep hosts that resolve only to non-global/private IPs (RFC1918, loopback, CGNAT, link-local)")
     ap.add_argument("--max-per-pattern", type=int, default=DEFAULT_MAX_PER_PATTERN,
                     help=f"cap enumerated numbered server fleets per (zone, template) to N hosts (default: {DEFAULT_MAX_PER_PATTERN}; 0 = unlimited)")
+    ap.add_argument("--max-per-http-cluster", type=int, default=DEFAULT_MAX_PER_HTTP_CLUSTER,
+                    help=f"cap proven HTTP-200 multi-tenant clone clusters per zone (using alive.jsonl) to N hosts (default: {DEFAULT_MAX_PER_HTTP_CLUSTER}; 0 = unlimited)")
+    ap.add_argument("--dedup-scope-clones", action="store_true",
+                    help="also apply --max-per-http-cluster to explicit scope URL clones (e.g. large white-label tenant URL lists)")
     ap.add_argument("--exclude-file", action="append",
                     help="extra file with glob or re:<regex> patterns to exclude (one per line, # comments); repeatable")
     ap.add_argument("--tlds", help="file with TLDs (one per line) to expand regional wildcards like example.*")
@@ -934,7 +1110,9 @@ def main() -> int:
     if args.resolved and args.mode == "hosts":
         dns_records, snapshots, wc_zones = load_dns_snapshots(roots)
 
+    dir_to_prog: dict[str, str] | None = None
     if args.mode == "hosts" and not args.no_enum:
+        dir_to_prog = {}
         enum_entries: list[tuple[Path, str, str, str]] = []
         meta_paths: list[str] = []
         for root, _ in roots:
@@ -945,10 +1123,13 @@ def main() -> int:
                     meta_paths.append(meta)
         enum_contents = read_data_many([e[1] for e in enum_entries] + list(set(meta_paths)))
         for root, f, plat, handle in enum_entries:
-            meta = os.path.join(os.path.dirname(f), "meta.json")
+            d = os.path.dirname(f)
+            meta = os.path.join(d, "meta.json")
             if meta in enum_contents:
                 handle = json.loads(enum_contents[meta]).get("handle", handle)
-            pr = bykey.get((root, f"{plat}/{handle}"))
+            pkey = f"{plat}/{handle}"
+            dir_to_prog[d] = pkey
+            pr = bykey.get((root, pkey))
             if pr is None:
                 continue  # program filtered out or no longer listed
             for line in enum_contents[f].splitlines():
@@ -974,13 +1155,29 @@ def main() -> int:
     if args.mode == "hosts":
         bl_pats = [] if (args.no_blacklist or args.keep_noise) else load_exclude_patterns(resolve_blacklist_paths(args.public_only))
         excl_pats = load_exclude_patterns(args.exclude_file)
+        max_http = max(0, args.max_per_http_cluster)
+        http_records: dict[str, dict] = {}
+        if not args.keep_noise and max_http > 0:
+            zone_counts: collections.Counter = collections.Counter()
+            for h, e in out.items():
+                if args.dedup_scope_clones or "scope" not in e["src"]:
+                    z = parent_zone(h)
+                    if z:
+                        zone_counts[z] += 1
+            big_zones = {z for z, c in zone_counts.items() if c >= HTTP_CLUSTER_MIN_SIZE}
+            if big_zones:
+                needed_progs = {k for h, e in out.items() if parent_zone(h) in big_zones for k in e["progs"]}
+                http_records = load_alive_http(roots, needed_progs, dir_to_prog=dir_to_prog)
         dropped = filter_hosts(
             out,
             dns_records=dns_records,
             wc_zones=wc_zones,
+            http_records=http_records,
             keep_noise=args.keep_noise,
             keep_private_ip=args.keep_private_ip,
             max_per_pattern=max(0, args.max_per_pattern),
+            max_per_http_cluster=max_http,
+            dedup_scope_clones=args.dedup_scope_clones,
             blacklist_patterns=bl_pats,
             exclude_patterns=excl_pats,
         )

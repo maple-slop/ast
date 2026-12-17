@@ -16,7 +16,7 @@
 *.in-addr.arpa
 *.ip6.arpa
 
-# --- Stitched passive-DNS / GFW-poisoned junk on CN-hosted authoritative zones ---
+# --- Stitched passive-DNS / GFW-poisoned / malformed junk ---
 *adnswildcard*
 *webproxy*.ezviz7.com
 *sslproxy*.ezviz7.com
@@ -31,15 +31,41 @@
 *comssets*.canva-apps.cn
 *bdjobs*.canva-apps.cn
 *vpn*.canva-apps.cn
+*bounceme*.triplinkintl.com
+*netoppof*.triplinkintl.com
+*.toolbar.raw.githubusercontent.com
+*appapp.vercel.com
+*appapp.vercel.live
+*update.update.*
+*------*
 
-# --- High-volume per-customer / CDN-cache / probe-anchor / ISP rDNS zones ---
+# --- Nameservers, outbound mail relays, CDN caches, probe anchors & ISP rDNS ---
 *.unifi-hosting.ui.com
 *.unifi-hosting.stg.ui.com
 *.unifi-hosting.dev.ui.com
-*.1.oca.nflxvideo.net
+*.nflxvideo.net
 *.1.nflxso.net
+*.ns.cloudflare.com
+*.notifications-sendgrid.statuspage.io
+*.mx.tumblr.com
+*.media.tumblr.com
+*.smtp.github.com
+re:^o[0-9]+\.(em|email|mail|abmail\.email|mx)\..*$
+*.live.mmcdn.com
+*.cdn.vodafone.pt
+*.cdn.fetlife.com
+*.cdn.bitdefender.net
 *.ftp.infomaniak.com
 *.anchors.atlas.ripe.net
 *.customers.ownit.se
 *.rev.vodafone.pt
 *.cust.vodafone.cz
+re:^[a-z][0-9a-f]{30,}\.circuloapps\.com$
+
+# --- Multi-tenant user-content / non-200 customer portal zones (explicit scope URLs exempt) ---
+re:^(?!.*\.(?:srvcs|static|assets)\.tumblr\.com$)(?!(?:www|api|assets|embed|safe|secure|platform|help|shop|domains|advertise|starthere|test-payment|api-http2|www-http2)\.)[a-z0-9_.-]+\.tumblr\.com$
+re:^[^.]+\.auth\.[^.]+\.amazoncognito\.com$
+re:^(?!(?:au|ca|eu|us|uk|help|speedtest-[a-z0-9-]+|lab[0-9]+-[a-z0-9-]+)\.)[^.]+\.workplace\.datto\.com$
+*.public.atlastunnel.com
+*.private.atlastunnel.com
+*.restricted.atlastunnel.com

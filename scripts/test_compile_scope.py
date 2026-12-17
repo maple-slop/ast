@@ -227,23 +227,123 @@ class TestLeakedWildcardAndFilterHosts(unittest.TestCase):
             "0-server.sslproxy.gatewayvv1.civ.hicloudcam.com",
             "000077bc-0ce1-467c-a712-21515bea8240.unifi-hosting.ui.com",
             "ipv4-c001-abe001-penteledata-isp.1.oca.nflxvideo.net",
+            "lo0.es01.bom001.ix.nflxvideo.net",
             "012au.ftp.infomaniak.com",
             "ae-dxb-as15412-client.anchors.atlas.ripe.net",
             "10.webproxy.idc-lorien.canva.cn",
             "1.2.3.4.nip.io",
+            "admin.bounceme.netoppofcassandraddd-gateway.devradio.triplinkintl.com",
+            "acc-cms.toolbar.raw.githubusercontent.com",
+            "3com.vercel.appapp.vercel.com",
+            "0ywwww.update.update.cambridgecandlecompany.co.uk",
+            "0--------------------------9.tumblr.com",
+            "ace.ns.cloudflare.com",
+            "o1.notifications-sendgrid.statuspage.io",
+            "o12.mx.tumblr.com",
+            "25.media.tumblr.com",
+            "in-5.smtp.github.com",
+            "o1.em.spotify.com",
+            "o2504.abmail.email.etsy.com",
+            "edge16-hel.live.mmcdn.com",
+            "h3a066394de0991fb681015679f5a56f7b4c122f5b65065.circuloapps.com",
+            "fashgasm10.tumblr.com",
+            "20902.zhijiagey320.tumblr.com",
+            "acc-4shipping.auth.eu-central-1.amazoncognito.com",
+            "actrack.workplace.datto.com",
+            "agupta32.public.atlastunnel.com",
+            "abail.private.atlastunnel.com",
         ):
             self.assertTrue(cs.matches_exclude(noisy, pats), noisy)
         # Must NOT match real sibling/unrelated hosts
         for clean in (
             "api.ezviz7.com",
+            "api.triplinkintl.com",
             "www.netflix.com",
             "unifi-hosting.dev.svc.ui.com",
             "qbowebproxy.api.intuit.com",
             "awssslproxy-authcode-flow-iad.iad.proxy.amazon.com",
             "www.canva.cn",
             "www.infomaniak.com",
+            "api.statuspage.io",
+            "www.tumblr.com",
+            "api.tumblr.com",
+            "ls.srvcs.tumblr.com",
+            "auth.us-east-1.amazoncognito.com",
+            "au.workplace.datto.com",
+            "help.workplace.datto.com",
+            "identity.atlastunnel.com",
+            "raw.githubusercontent.com",
+            "actions.circuloapps.com",
+            "mail.spotify.com",
         ):
             self.assertFalse(cs.matches_exclude(clean, pats), clean)
+
+    def test_default_blacklist_exempts_explicit_scope(self):
+        bl = cs.load_exclude_patterns([str(cs.DEFAULT_BLACKLIST)])
+        out = {
+            "shutterfly-prod.auth.us-east-1.amazoncognito.com": _entry("scope"),
+            "random-tenant.auth.us-east-1.amazoncognito.com": _entry("enum"),
+        }
+        dropped = cs.filter_hosts(out, blacklist_patterns=bl)
+        self.assertEqual(sorted(out), ["shutterfly-prod.auth.us-east-1.amazoncognito.com"])
+        self.assertEqual(dropped["blacklisted"], 1)
+
+    def test_http_clone_fingerprint_and_capping(self):
+        # Reject non-200, tiny API root, and WAF/error titles
+        self.assertIsNone(cs.http_clone_fingerprint({"status_code": 302, "content_length": 500, "title": "Login"}))
+        self.assertIsNone(cs.http_clone_fingerprint({"status_code": 403, "content_length": 2045, "title": "Cloudflare"}))
+        self.assertIsNone(cs.http_clone_fingerprint({"status_code": 200, "content_length": 2, "title": ""}))
+        self.assertIsNone(cs.http_clone_fingerprint({"status_code": 200, "content_length": 188, "title": "Request Rejected"}))
+        self.assertIsNone(cs.http_clone_fingerprint({"status_code": 200, "content_length": 500, "title": "Error 467"}))
+        fp1 = cs.http_clone_fingerprint({"status_code": 200, "content_length": 450, "title": "", "webserver": "AmazonS3"})
+        fp2 = cs.http_clone_fingerprint({"status_code": 200, "content_length": 452, "title": "", "webserver": "AmazonS3"})
+        self.assertIsNotNone(fp1)
+        self.assertEqual(fp1, fp2)
+
+        # Build a zone with 25 identical HTTP-200 enum clones + 3 distinct apps + 1 explicit scope clone
+        out = {"api.saas.example.com": _entry("enum"), "docs.saas.example.com": _entry("enum"), "admin.saas.example.com": _entry("enum")}
+        out["scoped.saas.example.com"] = _entry("scope")
+        http_recs = {
+            "api.saas.example.com": {"status_code": 200, "content_length": 9000, "title": "API", "webserver": "nginx", "tech": []},
+            "docs.saas.example.com": {"status_code": 200, "content_length": 12000, "title": "Docs", "webserver": "nginx", "tech": []},
+            "admin.saas.example.com": {"status_code": 403, "content_length": 500, "title": "Forbidden", "webserver": "nginx", "tech": []},
+            "scoped.saas.example.com": {"status_code": 200, "content_length": 1721, "title": "Portal", "webserver": "nginx", "tech": ["React"]},
+        }
+        for i in range(25):
+            h = f"tenant{i:02d}.saas.example.com"
+            out[h] = _entry("enum")
+            http_recs[h] = {"status_code": 200, "content_length": 1721, "title": "Portal", "webserver": "nginx", "tech": ["React"]}
+
+        # Default (dedup_scope_clones=False): caps enum clones to 5, preserves distinct apps + scoped host
+        out_copy = {k: dict(v) for k, v in out.items()}
+        dropped = cs.filter_hosts(out_copy, http_records=http_recs, max_per_pattern=0, max_per_http_cluster=5)
+        self.assertEqual(dropped["http-clone-cap"], 20)
+        self.assertIn("scoped.saas.example.com", out_copy)
+        self.assertIn("api.saas.example.com", out_copy)
+        self.assertIn("docs.saas.example.com", out_copy)
+        self.assertIn("admin.saas.example.com", out_copy)
+        self.assertEqual(len(out_copy), 9)  # 3 distinct + 1 scoped + 5 capped clones
+
+        # With dedup_scope_clones=True: explicit scope clone counts in the cluster
+        out_copy2 = {k: dict(v) for k, v in out.items()}
+        dropped2 = cs.filter_hosts(out_copy2, http_records=http_recs, max_per_pattern=0, max_per_http_cluster=5, dedup_scope_clones=True)
+        self.assertEqual(dropped2["http-clone-cap"], 21)
+        self.assertEqual(len(out_copy2), 8)
+
+    def test_load_alive_http_malformed_and_rank(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p = root / "enum" / "hackerone" / "demo"
+            p.mkdir(parents=True)
+            (p / "alive.jsonl").write_text(
+                "not valid json\n"
+                + json.dumps({"input": "a.example.com", "url": "http://a.example.com", "status_code": 301, "content_length": 100}) + "\n"
+                + json.dumps({"input": "a.example.com", "url": "https://a.example.com", "status_code": 200, "content_length": 1500, "title": "App"}) + "\n",
+                encoding="utf-8",
+            )
+            recs = cs.load_alive_http([(root, False)], {"hackerone/demo"})
+            self.assertEqual(recs["a.example.com"]["status_code"], 200)
+            self.assertEqual(recs["a.example.com"]["title"], "App")
 
     def test_exclude_inline_comments_and_regex_rules(self):
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as tf:
