@@ -395,7 +395,9 @@ BARE_2OCT_LABEL_RE = re.compile(
     r"(\d{1,3})[-._](\d{1,3})$"
 )
 UUID_RE = re.compile(r"(?:^|[-._])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:$|[-._])")
-HEX_ID_RE = re.compile(r"(?:^|[-._])(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{16,}(?:$|[-._])")
+# Bare >=16-char mixed hex label, or delimited >=32-char mixed hex hash (preserves service-prefixed 16-23 char pod/k8s suffixes like alertmanager-<16hex>)
+BARE_HEX_LABEL_RE = re.compile(r"^(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{16,}$")
+HEX_ID_RE = re.compile(r"(?:^|[-._])(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{32,}(?:$|[-._])")
 DIGITS_RE = re.compile(r"\d+")
 
 DEFAULT_MAX_PER_PATTERN = 20
@@ -461,27 +463,31 @@ def matches_wildcard_ips(ips: list[str], pool: set[str]) -> bool:
 
 
 def is_leaked_wildcard(host: str, rec: dict | None, wc_zones: dict[str, tuple[set[str], set[str]]]) -> bool:
-    """Check whether a non-wildcard DNS record actually matches a known wildcard
-    pool/CNAME on its parent or an ancestor zone."""
+    """Check whether a non-wildcard DNS record matches a known wildcard
+    pool/CNAME on its immediate parent zone.
+
+    Does not walk up to ancestor zones: under RFC 4592 an explicit sub-zone
+    whose own wildcard probe returned NXDOMAIN is not a wildcard even if it
+    shares Cloudflare/CDN edge IPs with a wildcard on an ancestor domain.
+    """
     if not rec or not wc_zones:
         return False
-    cnames = rec.get("cname") or []
-    ips_a = rec.get("a") or []
-    ips_aaaa = rec.get("aaaa") or []
     z = parent_zone(host)
-    while z:
-        wc = wc_zones.get(z)
-        if wc is not None:
-            wc_ips, wc_cnames = wc
-            if cnames and (cnames[0] in wc_cnames or cnames[-1] in wc_cnames):
-                return True
-            if ips_a:
-                if matches_wildcard_ips(ips_a, wc_ips):
-                    return True
-            elif ips_aaaa:
-                if matches_wildcard_ips(ips_aaaa, wc_ips):
-                    return True
-        z = parent_zone(z)
+    if not z:
+        return False
+    wc = wc_zones.get(z)
+    if wc is None:
+        return False
+    wc_ips, wc_cnames = wc
+    cnames = rec.get("cname") or []
+    if cnames and (cnames[0] in wc_cnames or cnames[-1] in wc_cnames):
+        return True
+    ips_a = rec.get("a") or []
+    if ips_a:
+        return matches_wildcard_ips(ips_a, wc_ips)
+    ips_aaaa = rec.get("aaaa") or []
+    if ips_aaaa:
+        return matches_wildcard_ips(ips_aaaa, wc_ips)
     return False
 
 
@@ -588,11 +594,14 @@ def ip_mapping_kind(host: str, rec: dict | None) -> str | None:
 
 
 def is_generated_id(host: str) -> bool:
-    """True when the subdomain contains a canonical UUID or a delimited >=16-char mixed hex hash."""
+    """True when the subdomain contains a canonical UUID, a bare >=16-char mixed hex label,
+    or a delimited >=32-char mixed hex hash."""
     sub = subdomain_part(host)
     if not sub:
         return False
-    return bool(UUID_RE.search(sub) or HEX_ID_RE.search(sub))
+    if UUID_RE.search(sub) or HEX_ID_RE.search(sub):
+        return True
+    return any(BARE_HEX_LABEL_RE.match(lbl) for lbl in sub.split("."))
 
 
 def pattern_skeleton(host: str) -> tuple[str, str] | None:

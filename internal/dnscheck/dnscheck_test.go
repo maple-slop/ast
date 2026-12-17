@@ -214,9 +214,6 @@ func TestIsWildcard(t *testing.T) {
 	if parent("example.com") != "" || parent("a.example.com") != "example.com" {
 		t.Error("parent")
 	}
-	if baseZone("a.b.example.com") != "example.com" || baseZone("a.b.example.co.uk") != "example.co.uk" {
-		t.Error("baseZone")
-	}
 }
 
 func TestIsWildcardRotatingPoolCNAMEFirstAndAAAA(t *testing.T) {
@@ -247,25 +244,24 @@ func TestIsWildcardRotatingPoolCNAMEFirstAndAAAA(t *testing.T) {
 	}
 }
 
-func TestRunAncestorWildcardFallback(t *testing.T) {
+func TestRunExplicitSubzoneNotFlaggedByAncestorWildcard(t *testing.T) {
 	root := t.TempDir()
 	enum, out := filepath.Join(root, "enum"), filepath.Join(root, "dns")
 	writeHosts(t, enum, "h1", "p",
-		"0.1.2.3.rdns.example.com",
-		"api.sub.example.com",
+		"junk.example.com",
+		"dev.api.example.com",
 	)
-	// Simulate deep sub-zone probe timing out / returning nothing while the
-	// base zone (*.example.com) answers with the wildcard IP.
+	// *.example.com is a Cloudflare wildcard returning 104.18.41.194, while
+	// *.api.example.com is NOT a wildcard (probes return NXDOMAIN) even though
+	// dev.api.example.com shares the same Cloudflare edge IP.
 	resolve := func(_ context.Context, hosts []string) (map[string]Record, error) {
 		res := map[string]Record{}
 		for _, h := range hosts {
 			switch {
-			case h == "0.1.2.3.rdns.example.com":
-				res[h] = Record{Host: h, A: []string{"198.51.100.5"}}
-			case h == "api.sub.example.com":
-				res[h] = Record{Host: h, A: []string{"203.0.113.9"}}
+			case h == "junk.example.com" || h == "dev.api.example.com":
+				res[h] = Record{Host: h, A: []string{"104.18.41.194"}}
 			case strings.HasPrefix(h, "wc-") && strings.Count(h, ".") == 2 && strings.HasSuffix(h, ".example.com"):
-				res[h] = Record{Host: h, A: []string{"198.51.100.5"}}
+				res[h] = Record{Host: h, A: []string{"104.18.41.194"}}
 			}
 		}
 		return res, nil
@@ -274,8 +270,8 @@ func TestRunAncestorWildcardFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := readLines(t, filepath.Join(out, "h1", "p", "resolved.txt"))
-	if strings.Join(got, ",") != "api.sub.example.com" {
-		t.Fatalf("resolved = %v, want only api.sub.example.com", got)
+	if strings.Join(got, ",") != "dev.api.example.com" {
+		t.Fatalf("resolved = %v, want dev.api.example.com kept", got)
 	}
 }
 

@@ -245,7 +245,7 @@ func checkChunk(ctx context.Context, cfg Config, chunk []slice) (int, error) {
 		return 0, fmt.Errorf("wildcard probes: %w", err)
 	}
 	for h, r := range got {
-		r.Wildcard = isHostWildcard(h, r, wild)
+		r.Wildcard = isWildcard(r, wild[parent(h)])
 		got[h] = r
 	}
 
@@ -341,31 +341,22 @@ type wildcard struct {
 
 const probesPerZone = 3
 
-// wildcardAnswers looks up random names under the parent (and base ancestor)
-// of every resolving host and returns the answers of zones with a wildcard record.
+// wildcardAnswers looks up random names under the parent of every resolving
+// host and returns the answers of the zones that have a wildcard record.
 func wildcardAnswers(ctx context.Context, resolve ResolveFunc, got map[string]Record) (map[string]*wildcard, error) {
 	probeZone := map[string]string{}
 	var probes []string
 	zones := map[string]bool{}
-	addZone := func(z string) {
+	for h := range got {
+		z := parent(h)
 		if z == "" || zones[z] {
-			return
+			continue
 		}
 		zones[z] = true
 		for i := 0; i < probesPerZone; i++ {
 			name := randomLabel() + "." + z
 			probeZone[name] = z
 			probes = append(probes, name)
-		}
-	}
-	for h := range got {
-		p := parent(h)
-		if p == "" {
-			continue
-		}
-		addZone(p)
-		if base := baseZone(p); base != "" && base != p {
-			addZone(base)
 		}
 	}
 	out := map[string]*wildcard{}
@@ -396,17 +387,6 @@ func wildcardAnswers(ctx context.Context, resolve ResolveFunc, got map[string]Re
 		}
 	}
 	return out, nil
-}
-
-// isHostWildcard checks a host against its immediate parent zone and any
-// ancestor zone that returned a wildcard answer.
-func isHostWildcard(host string, r Record, wild map[string]*wildcard) bool {
-	for z := parent(host); z != ""; z = parent(z) {
-		if isWildcard(r, wild[z]) {
-			return true
-		}
-	}
-	return false
 }
 
 // isWildcard reports whether a host's answer is its zone's wildcard answer:
@@ -445,21 +425,6 @@ func matchesWildcardIPs(ips []string, pool map[string]bool) bool {
 	// returning a random subset per lookup) may include IPs not seen in the
 	// wildcard probes; require at least two matching IPs and >= 50% overlap.
 	return len(ips) >= 3 && matched >= 2 && matched*2 >= len(ips)
-}
-
-// baseZone returns the shortest 2-label zone (or 3-label for two-part ccTLDs
-// like co.uk) at or above z, so ancestor wildcards are probed even when deep
-// sub-zone probes are rate-limited.
-func baseZone(z string) string {
-	parts := strings.Split(z, ".")
-	if len(parts) <= 2 {
-		return z
-	}
-	last, prev := parts[len(parts)-1], parts[len(parts)-2]
-	if len(last) == 2 && len(prev) <= 3 && len(parts) >= 3 {
-		return strings.Join(parts[len(parts)-3:], ".")
-	}
-	return strings.Join(parts[len(parts)-2:], ".")
 }
 
 // parent returns the name one label up, or "" when that would be a bare TLD.

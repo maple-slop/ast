@@ -50,7 +50,7 @@
 *.mx.tumblr.com
 *.media.tumblr.com
 *.smtp.github.com
-re:^o[0-9]+\.(em|email|mail|abmail\.email|mx)\..*$
+re:^o(?!365\.)[0-9]+\.(em|email|mail|abmail\.email|mx)\..*$
 *.live.mmcdn.com
 *.cdn.vodafone.pt
 *.cdn.fetlife.com

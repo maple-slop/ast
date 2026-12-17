@@ -92,10 +92,12 @@ class TestGeneratedIDAndPrivateIP(unittest.TestCase):
         self.assertTrue(cs.is_generated_id("test-000077bc-0ce1-467c-a712-21515bea8240.internal.example.com"))
         self.assertTrue(cs.is_generated_id("000515e9d72c5dcc00d9972ae14806d6.apps.example.com"))
         self.assertTrue(cs.is_generated_id("cd-00328631ce833971a62807c95355ced8.status.example.com"))
-        # Must not flag pure letters, pure digits, or short hex
+        # Must not flag pure letters, pure digits, short hex, or service-prefixed 16-23 char pod hashes
         self.assertFalse(cs.is_generated_id("accommodatedbeefcafe.example.com"))
         self.assertFalse(cs.is_generated_id("12345678901234567890.example.com"))
         self.assertFalse(cs.is_generated_id("deadbeef1234.example.com"))
+        self.assertFalse(cs.is_generated_id("alertmanager-2253c8f6d580b46c.api.example.com"))
+        self.assertFalse(cs.is_generated_id("prometheus-0ef14e979f5faa192e7b6e0.dev.example.com"))
 
     def test_non_global_ips(self):
         for ip in ("10.0.0.1", "172.16.1.1", "192.168.1.1", "100.64.0.1", "127.0.0.1", "::1", "fd00::1"):
@@ -118,9 +120,9 @@ class TestLeakedWildcardAndFilterHosts(unittest.TestCase):
         self.assertFalse(cs.is_leaked_wildcard("b.pool.example.com", {"a": ["1.1.1.1", "8.8.8.8", "8.8.4.4"]}, wc_zones))
         # CNAME[0] match despite rotating downstream hop
         self.assertTrue(cs.is_leaked_wildcard("x.edge.example.com", {"a": ["7.7.7.7"], "cname": ["cdn.example.net", "nlb-4.cloud.example"]}, wc_zones))
-        # Ancestor zone match
-        self.assertTrue(cs.is_leaked_wildcard("a.b.c.deep.example.com", {"a": ["5.5.5.5"]}, wc_zones))
-        self.assertFalse(cs.is_leaked_wildcard("a.b.c.deep.example.com", {"a": ["6.6.6.6"]}, wc_zones))
+        # Must NOT walk up to ancestor zone when immediate parent is not a wildcard
+        # (protects explicit Cloudflare-proxied sub-zones like dev.api.example.com)
+        self.assertFalse(cs.is_leaked_wildcard("dev.api.deep.example.com", {"a": ["5.5.5.5"]}, wc_zones))
 
     def test_filter_hosts_end_to_end(self):
         out = {
@@ -275,6 +277,7 @@ class TestLeakedWildcardAndFilterHosts(unittest.TestCase):
             "raw.githubusercontent.com",
             "actions.circuloapps.com",
             "mail.spotify.com",
+            "o365.mail.effem.com",
         ):
             self.assertFalse(cs.matches_exclude(clean, pats), clean)
 
