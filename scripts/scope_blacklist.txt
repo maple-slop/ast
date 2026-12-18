@@ -69,3 +69,7 @@ re:^(?!(?:au|ca|eu|us|uk|help|speedtest-[a-z0-9-]+|lab[0-9]+-[a-z0-9-]+)\.)[^.]+
 *.public.atlastunnel.com
 *.private.atlastunnel.com
 *.restricted.atlastunnel.com
+
+# --- Ephemeral CI / review-app preview zones ---
+*.ew.k8s-001.unibas.ch
+re:^[0-9]+-[a-z0-9-]+\.k8s-001\.unibas\.ch$
