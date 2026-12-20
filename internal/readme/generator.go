@@ -124,6 +124,7 @@ Continuously updated bug bounty asset inventory — scope + enumeration.
 
 	b.WriteString("## Credits & References\n\n")
 	b.WriteString("- [arkadiyt/bounty-targets-data](https://github.com/arkadiyt/bounty-targets-data) — pioneering bug bounty scope dataset\n")
+	b.WriteString("- [Lissy93/bug-bounties](https://github.com/Lissy93/bug-bounties) — independent program directory (`independent` platform, MIT © Alicia Sykes)\n")
 	b.WriteString("- [trickest/inventory](https://github.com/trickest/inventory) — continuous enumeration inspiration\n")
 	b.WriteString("- [trickest/resolvers](https://github.com/trickest/resolvers) — curated DNS resolver list\n")
 	b.WriteString("- [ProjectDiscovery](https://github.com/projectdiscovery) — subfinder, httpx, naabu, dnsx, tlsx\n\n")

@@ -26,6 +26,7 @@ const (
 	PlatformIntigriti   = "intigriti"
 	PlatformYesWeHack   = "yeswehack"
 	PlatformHackenProof = "hackenproof"
+	PlatformIndependent = "independent"
 )
 
 func Default() *Config {

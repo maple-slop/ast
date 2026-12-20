@@ -27,7 +27,7 @@ _spec = importlib.util.spec_from_file_location("compile_scope", os.path.join(HER
 cs = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cs)
 
-DEFAULT_PLATFORMS = ["hackerone", "bugcrowd", "intigriti", "yeswehack", "hackenproof"]
+DEFAULT_PLATFORMS = ["hackerone", "bugcrowd", "intigriti", "yeswehack", "hackenproof", "independent"]
 
 
 def count_nonempty_lines(path: Path) -> int:

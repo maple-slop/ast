@@ -62,6 +62,7 @@ var AllPlatforms = []PlatformInfo{
 	{Key: "intigriti", Name: "Intigriti"},
 	{Key: "yeswehack", Name: "YesWeHack"},
 	{Key: "hackenproof", Name: "HackenProof"},
+	{Key: "independent", Name: "Independent"},
 }
 
 func IsKnownPlatform(key string) bool {

@@ -23,6 +23,7 @@ import (
 	"github.com/maple-slop/assets/internal/platform/bugcrowd"
 	"github.com/maple-slop/assets/internal/platform/hackenproof"
 	"github.com/maple-slop/assets/internal/platform/hackerone"
+	"github.com/maple-slop/assets/internal/platform/independent"
 	"github.com/maple-slop/assets/internal/platform/intigriti"
 	"github.com/maple-slop/assets/internal/platform/yeswehack"
 	"github.com/maple-slop/assets/internal/readme"
@@ -712,6 +713,8 @@ func buildScrapers(cfg *config.Config, f *fetcher.Fetcher) []platform.Scraper {
 				Fetcher: f,
 				APIKey:  cfg.APIKeys[config.PlatformHackenProof],
 			}))
+		case config.PlatformIndependent:
+			scrapers = append(scrapers, independent.New(deps))
 		}
 	}
 	return scrapers

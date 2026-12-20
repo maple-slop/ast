@@ -7,8 +7,9 @@ Guide for coding agents working in `maple-slop/ast` (the public bug bounty asset
 `assets` is a Go CLI that scrapes public bug bounty program scopes, runs continuous subdomain/HTTP enumeration, takes DNS resolution snapshots, and compiles clean scope lists.
 
 - **CLI entrypoint**: `main.go` -> `cmd/root.go` (`scrape`, `import-csv`, `enum`, `dns`, `status`, `readme`)
-- **Platforms & scrapers**: `internal/platform/` (`hackerone`, `bugcrowd`, `intigriti`, `yeswehack`, `hackenproof`) + HackerOne CSV importer (`internal/platform/hackerone/csv.go`)
+- **Platforms & scrapers**: `internal/platform/` (`hackerone`, `bugcrowd`, `intigriti`, `yeswehack`, `hackenproof`, `independent`) + HackerOne CSV importer (`internal/platform/hackerone/csv.go`)
 - **Storage**: `internal/store/` — deterministic zstd-compressed (`*.zst`) files under `results/` (or `--results-dir`)
+- **`independent` platform**: imports self-hosted programs from the community-maintained [`Lissy93/bug-bounties`](https://github.com/Lissy93/bug-bounties) `independent-programs.yml`. Its scope fields are free text, so `internal/platform/independent/scope.go` extracts hosts/URLs/wildcards heuristically (best effort) and keeps anything else verbatim as `OTHER`. Out-of-scope prose is only turned into host exclusions when the line is essentially just hosts, so a sentence mentioning the program's own domain never excludes it.
 - **Enumeration & DNS**: `internal/runner/`, `internal/dnscheck/`, `internal/tools/`, `internal/takeover/`
 - **Query & ops scripts**: `scripts/compile_scope.py`, `scripts/lookup.py`, `scripts/stats.py`, `scripts/push-data.sh`, `scripts/trigger-workflows.sh`
 
@@ -30,7 +31,7 @@ Guide for coding agents working in `maple-slop/ast` (the public bug bounty asset
 ## CI, Workflows & Scheduling
 
 - `.github/workflows/ci.yml`: runs on `main` push/PR and checks `gofmt -d -s .`, `go vet ./...`, `go build ./...`, and `go test -race ./...`. Always run these before committing Go changes.
-- `.github/workflows/scrape.yml`: daily at `12:00 UTC` — scrapes all 5 public platforms, updates `platforms`, `aggregates`, `index.json.zst` on `data`, and updates `README.md` on `main`.
+- `.github/workflows/scrape.yml`: daily at `12:00 UTC` — scrapes all 6 public platforms, updates `platforms`, `aggregates`, `index.json.zst` on `data`, and updates `README.md` on `main`.
 - `.github/workflows/enum.yml`: every 6h (`00/06/12/18 UTC`) — 5-platform matrix, incremental (`--scan-every 48h --deep-every 336h --budget 270m`), publishes `enum/<platform>`.
 - `.github/workflows/dns.yml`: every 6h (`03/09/15/21 UTC`) — 5-platform matrix (`--every 24h --budget 35m`), publishes `dns/<platform>`.
 - **Crontab scheduling**: GitHub does not trigger `schedule:` runs on this repo, so `scripts/trigger-workflows.sh` is invoked hourly by local crontab (`0 * * * * ... >>~/.cache/ast-cron.log 2>&1`) and triggers due workflows via `gh workflow run -R maple-slop/ast`.

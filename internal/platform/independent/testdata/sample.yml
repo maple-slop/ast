@@ -1,0 +1,61 @@
+# Synthetic entries modeled on shapes seen in independent-programs.yml.
+companies:
+
+- company: Example Bounty
+  url: https://example.com/security
+  rewards:
+  - '*bounty'
+  - '*recognition'
+  program_type: vdp
+  status: active
+  scope:
+  - target: example.com
+    type: web
+  - target: '*.example.com'
+    type: web
+  - target: api.example.com
+    type: Backend API
+  - target: Smart contracts
+    type: Smart contracts
+  domains:
+  - example.com
+  - "www.example.com\tOur website."
+  out_of_scope:
+  - Hosting provider, ISP, or any systems not owned by example.com.
+  - Subdomains served by third parties, such as support.example.com
+  - status.example.com
+
+- company: Zürcher Pathé
+  url: https://zp.example.org/vdp
+  program_type: hybrid
+  status: paused
+  domains:
+  - zp.example.org and all subdomains
+
+- company: Prose Only
+  url: https://prose.example.net/policy
+  program_type: vdp
+  min_payout: 0
+  description: no scope at all
+
+- company: Twin
+  url: https://twin-one.example/vdp
+  program_type: vdp
+  domains:
+  - one.example
+
+- company: twin
+  url: https://twin-two.example/vdp
+  max_payout: "1,000"
+  domains:
+  - two.example
+
+- company: Dup Co
+  url: https://dup.example/security
+  domains:
+  - a.dup.example
+
+- company: Dup Co
+  url: https://dup.example/security
+  domains:
+  - b.dup.example
