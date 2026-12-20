@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       platform:
-        description: "Only this platform (hackerone, bugcrowd, intigriti, yeswehack, hackenproof); blank for all"
+        description: "Only this platform (hackerone, bugcrowd, intigriti, yeswehack, hackenproof, independent); blank for all"
         required: false
         default: ""
       handle:
@@ -32,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(github.event.inputs.platform && format('["{0}"]', github.event.inputs.platform) || '["hackerone","bugcrowd","intigriti","yeswehack","hackenproof"]') }}
+        platform: ${{ fromJSON(github.event.inputs.platform && format('["{0}"]', github.event.inputs.platform) || '["hackerone","bugcrowd","intigriti","yeswehack","hackenproof","independent"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 55
     steps:

@@ -24,7 +24,7 @@ on:
         required: false
         default: "amass"
       platform:
-        description: "Only this platform (hackerone, bugcrowd, intigriti, yeswehack, hackenproof); blank for all"
+        description: "Only this platform (hackerone, bugcrowd, intigriti, yeswehack, hackenproof, independent); blank for all"
         required: false
         default: ""
       handle:
@@ -45,7 +45,7 @@ jobs:
       fail-fast: false
       matrix:
         # A manual run can be limited to one platform; otherwise all of them.
-        platform: ${{ fromJSON(github.event.inputs.platform && format('["{0}"]', github.event.inputs.platform) || '["hackerone","bugcrowd","intigriti","yeswehack","hackenproof"]') }}
+        platform: ${{ fromJSON(github.event.inputs.platform && format('["{0}"]', github.event.inputs.platform) || '["hackerone","bugcrowd","intigriti","yeswehack","hackenproof","independent"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
     concurrency:
