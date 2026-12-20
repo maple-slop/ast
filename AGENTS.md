@@ -32,7 +32,7 @@ Guide for coding agents working in `maple-slop/ast` (the public bug bounty asset
 
 - `.github/workflows/ci.yml`: runs on `main` push/PR and checks `gofmt -d -s .`, `go vet ./...`, `go build ./...`, and `go test -race ./...`. Always run these before committing Go changes.
 - `.github/workflows/scrape.yml`: daily at `12:00 UTC` — scrapes all 6 public platforms, updates `platforms`, `aggregates`, `index.json.zst` on `data`, and updates `README.md` on `main`.
-- `.github/workflows/enum.yml`: every 6h (`00/06/12/18 UTC`) — 6-platform matrix, incremental (`--scan-every 48h --deep-every 336h --budget 270m`), publishes `enum/<platform>`.
+- `.github/workflows/enum.yml`: every 6h (`00/06/12/18 UTC`) — 6-platform matrix, incremental (`--scan-every 48h --deep-every 336h --budget 270m --program-timeout 120m --deadline 320m`), publishes `enum/<platform>`.
 - `.github/workflows/dns.yml`: every 6h (`03/09/15/21 UTC`) — 6-platform matrix (`--every 24h --budget 35m`), publishes `dns/<platform>`.
 - **Crontab scheduling**: GitHub does not trigger `schedule:` runs on this repo, so `scripts/trigger-workflows.sh` is invoked hourly by local crontab (`0 * * * * ... >>~/.cache/ast-cron.log 2>&1`) and triggers due workflows via `gh workflow run -R maple-slop/ast`.
 

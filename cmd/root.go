@@ -289,7 +289,7 @@ func enumCmd() *cobra.Command {
 	var withPorts, withDNS, withTLS bool
 	var deep bool
 	var discoveryNames []string
-	var scanEvery, deepEvery, budget time.Duration
+	var scanEvery, deepEvery, budget, deadline, programTimeout time.Duration
 	var deepMaxWildcards int
 	var threads, limit, concurrency int
 	cmd := &cobra.Command{
@@ -324,6 +324,13 @@ func enumCmd() *cobra.Command {
 			start := time.Now()
 			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
+			if deadline > 0 {
+				// Hard stop: cancel in-flight programs so the process exits (and CI can publish what
+				// finished) before an outer job timeout kills everything.
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, deadline)
+				defer cancel()
+			}
 
 			resolvers, err := runner.EnsureResolvers(ctx, runner.DefaultResolversCacheDir())
 			if err != nil {
@@ -401,7 +408,22 @@ func enumCmd() *cobra.Command {
 					for job := range jobs {
 						prog := job.item.Program
 						log.Info().Int("idx", job.idx).Int("total", len(work)).Str("platform", prog.Platform).Str("handle", prog.Handle).Bool("scan_due", job.item.ScanDue).Strs("deep", job.item.DeepRoots).Msg("enum program")
-						findings, err := r.Run(ctx, prog, job.item.DeepRoots)
+						pctx, cancel := ctx, context.CancelFunc(func() {})
+						if programTimeout > 0 {
+							pctx, cancel = context.WithTimeout(ctx, programTimeout)
+						}
+						progStart := time.Now()
+						findings, err := r.Run(pctx, prog, job.item.DeepRoots)
+						timedOut := pctx.Err() != nil && ctx.Err() == nil
+						cancel()
+						if timedOut {
+							log.Warn().Str("platform", prog.Platform).Str("handle", prog.Handle).Dur("timeout", programTimeout).Msg("program timed out; partial results kept, will retry next run")
+							continue
+						}
+						if ctx.Err() != nil {
+							log.Warn().Str("platform", prog.Platform).Str("handle", prog.Handle).Dur("ran", time.Since(progStart).Round(time.Second)).Msg("deadline reached; program interrupted")
+							continue
+						}
 						if err != nil {
 							log.Error().Err(err).Str("handle", prog.Handle).Msg("enum failed")
 							continue
@@ -449,6 +471,8 @@ func enumCmd() *cobra.Command {
 	cmd.Flags().DurationVar(&deepEvery, "deep-every", 0, "Re-run extra discovery on a wildcard only when its last run is older than this (0 = always)")
 	cmd.Flags().IntVar(&deepMaxWildcards, "deep-max-wildcards", 0, "Extra discovery on at most N wildcards per program per run, stalest first (0 = all)")
 	cmd.Flags().DurationVar(&budget, "budget", 0, "Stop starting new programs after this much time (0 = no limit)")
+	cmd.Flags().DurationVar(&deadline, "deadline", 0, "Cancel running programs and exit after this much time (0 = no limit)")
+	cmd.Flags().DurationVar(&programTimeout, "program-timeout", 0, "Abort a single program after this much time (0 = no limit)")
 	cmd.Flags().IntVar(&threads, "threads", 100, "Concurrent httpx workers")
 	cmd.Flags().IntVar(&limit, "limit", 0, "Process at most N programs (0 = all)")
 	cmd.Flags().IntVar(&concurrency, "concurrency", 8, "Programs processed in parallel")

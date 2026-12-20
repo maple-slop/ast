@@ -135,7 +135,9 @@ func (r *Runner) Run(ctx context.Context, prog platform.Program, deepRoots []str
 	log.Info().Str("handle", prog.Handle).Int("alive", len(aliveURLs)).Msg("httpx done")
 
 	var findings []takeover.Candidate
-	if len(previous) > 0 {
+	// A failed or interrupted httpx leaves partial results; diffing them against the previous
+	// run would report every missing host as takeover drift.
+	if len(previous) > 0 && err == nil {
 		dnsxOpts := r.cfg.DnsxArgs
 		if dnsxOpts.Resolvers == "" {
 			dnsxOpts.Resolvers = r.cfg.ResolversPath

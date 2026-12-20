@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rs/zerolog/log"
 )
@@ -57,6 +58,8 @@ func startCmd(ctx context.Context, opts StreamOptions) (*exec.Cmd, *bufio.Scanne
 		return nil, nil, err
 	}
 	cmd := exec.CommandContext(ctx, opts.Binary, opts.Args...)
+	// After a kill, don't wait forever for output pipes a stray child may still hold.
+	cmd.WaitDelay = 10 * time.Second
 	if len(opts.Env) > 0 {
 		cmd.Env = append(os.Environ(), opts.Env...)
 	}

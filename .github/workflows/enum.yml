@@ -122,8 +122,10 @@ jobs:
           else
             # Regular scan every 2 days, extra discovery per wildcard every 14 days,
             # at most 20 wildcards of one program per run. Stop starting programs
-            # after 4.5h so the job finishes and commits well before its 350m timeout.
-            ARGS+=("--scan-every" "48h" "--deep-every" "336h" "--deep-max-wildcards" "20" "--budget" "270m")
+            # after 4.5h; abort any single program after 2h (a hung httpx otherwise
+            # blocks forever); hard-stop at 320m so the publish step still runs
+            # before the 350m job timeout cancels the job and discards everything.
+            ARGS+=("--scan-every" "48h" "--deep-every" "336h" "--deep-max-wildcards" "20" "--budget" "270m" "--program-timeout" "120m" "--deadline" "320m")
           fi
           ./assets "${ARGS[@]}"
 
