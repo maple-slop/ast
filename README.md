@@ -97,7 +97,8 @@ assets readme
 | Intigriti | 166 |
 | YesWeHack | 49 |
 | HackenProof | 299 |
-| **Total** | **1403** |
+| Independent | 246 |
+| **Total** | **1649** |
 
 Data is kept on the `data` branch, not on `main`. Every file is zstd-compressed (`<name>.zst`), and the branch holds a single commit that each CI run replaces, so the repository does not grow with every update.
 
@@ -130,6 +131,7 @@ Layout under `results/` (each file with a `.zst` suffix):
 ## Credits & References
 
 - [arkadiyt/bounty-targets-data](https://github.com/arkadiyt/bounty-targets-data) — pioneering bug bounty scope dataset
+- [Lissy93/bug-bounties](https://github.com/Lissy93/bug-bounties) — independent program directory (`independent` platform, MIT © Alicia Sykes)
 - [trickest/inventory](https://github.com/trickest/inventory) — continuous enumeration inspiration
 - [trickest/resolvers](https://github.com/trickest/resolvers) — curated DNS resolver list
 - [ProjectDiscovery](https://github.com/projectdiscovery) — subfinder, httpx, naabu, dnsx, tlsx
