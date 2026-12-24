@@ -362,3 +362,18 @@ func TestRunNestedHandles(t *testing.T) {
 		t.Fatalf("Run --handle = %d, %v", n, err)
 	}
 }
+
+func TestReadHostsSkipsRedacted(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hostnames.txt")
+	content := "good.example.com\n████████\n███.example.com\nother.example.com\n"
+	if err := store.WriteData(path, []byte(content)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readHosts(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got, ",") != "good.example.com,other.example.com" {
+		t.Fatalf("readHosts = %v; want [good.example.com other.example.com]", got)
+	}
+}

@@ -84,6 +84,57 @@ type Deps struct {
 	APIKey  string
 }
 
+func IsRedacted(s string) bool {
+	return strings.ContainsRune(s, '█')
+}
+
+// HasOnlyRedactedScopes reports whether scopes is non-empty and every
+// identifier is blank or redacted.
+func HasOnlyRedactedScopes(scopes []Scope) bool {
+	if len(scopes) == 0 {
+		return false
+	}
+	for _, sc := range scopes {
+		if id := strings.TrimSpace(sc.Identifier); id != "" && !IsRedacted(id) {
+			return false
+		}
+	}
+	return true
+}
+
+// PreserveScopes carries forward usable unredacted scopes from prev when a
+// newly scraped program in next has only redacted scopes, or has no scopes
+// while paused. It returns the sorted handles whose scopes were preserved.
+func PreserveScopes(prev, next []Program) []string {
+	prevByHandle := make(map[string]Program, len(prev))
+	for _, p := range prev {
+		prevByHandle[strings.ToLower(p.Handle)] = p
+	}
+	var preserved []string
+	for i := range next {
+		needsPreserve := HasOnlyRedactedScopes(next[i].Scopes) || (len(next[i].Scopes) == 0 && next[i].Paused)
+		if !needsPreserve {
+			continue
+		}
+		old, ok := prevByHandle[strings.ToLower(next[i].Handle)]
+		if !ok || len(old.Scopes) == 0 || HasOnlyRedactedScopes(old.Scopes) {
+			continue
+		}
+		kept := make([]Scope, 0, len(old.Scopes))
+		for _, sc := range old.Scopes {
+			if strings.TrimSpace(sc.Identifier) != "" && !IsRedacted(sc.Identifier) {
+				kept = append(kept, sc)
+			}
+		}
+		if len(kept) > 0 {
+			next[i].Scopes = kept
+			preserved = append(preserved, next[i].Handle)
+		}
+	}
+	sort.Strings(preserved)
+	return preserved
+}
+
 func NormalizeWildcard(s string) string {
 	s = strings.TrimSpace(s)
 	s = strings.TrimPrefix(s, "https://")

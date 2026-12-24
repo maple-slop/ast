@@ -30,6 +30,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 
+	"github.com/maple-slop/assets/internal/platform"
 	"github.com/maple-slop/assets/internal/store"
 	"github.com/maple-slop/assets/internal/tools"
 )
@@ -568,7 +569,7 @@ func readHosts(path string) ([]string, error) {
 	var out []string
 	for _, line := range strings.Split(string(raw), "\n") {
 		h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(line)), ".")
-		if h == "" || seen[h] || !strings.Contains(h, ".") {
+		if h == "" || seen[h] || !strings.Contains(h, ".") || platform.IsRedacted(h) {
 			continue
 		}
 		seen[h] = true

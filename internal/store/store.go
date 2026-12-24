@@ -85,7 +85,7 @@ func (s *Store) WriteAggregates(all map[string][]platform.Program) error {
 				continue // not accepting submissions; aggregates list huntable targets only
 			}
 			for _, sc := range p.Scopes {
-				if !sc.Eligible {
+				if !sc.Eligible || platform.IsRedacted(sc.Identifier) {
 					continue
 				}
 				ident := platform.NormalizeWildcard(sc.Identifier)
@@ -143,7 +143,11 @@ func (s *Store) WriteIndex(all map[string][]platform.Program) error {
 		idx.Total += len(progs)
 		scopeCount := 0
 		for _, prog := range progs {
-			scopeCount += len(prog.Scopes)
+			for _, sc := range prog.Scopes {
+				if !platform.IsRedacted(sc.Identifier) {
+					scopeCount++
+				}
+			}
 		}
 		idx.Scopes[p.Key] = scopeCount
 		idx.TotalScopes += scopeCount

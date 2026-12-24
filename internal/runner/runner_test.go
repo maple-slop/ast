@@ -2,6 +2,7 @@ package runner
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/maple-slop/assets/internal/platform"
@@ -21,11 +22,27 @@ func TestExtractTargets(t *testing.T) {
 			{Identifier: "weird stuff with spaces", Type: platform.AssetWildcard, Eligible: true},
 			{Identifier: " ", Type: platform.AssetURL, Eligible: true},
 			{Identifier: "", Type: platform.AssetURL, Eligible: true},
+			{Identifier: "████████████████", Type: platform.AssetURL, Eligible: true},
+			{Identifier: "https://████████.example.com/", Type: platform.AssetWildcard, Eligible: true},
+			{Identifier: "API", Type: platform.AssetURL, Eligible: true},
+			{Identifier: "Gardener", Type: platform.AssetAPI, Eligible: true},
+			{Identifier: "https://bugcrowd-pam-###.oktapreview.com", Type: platform.AssetURL, Eligible: true},
+			{Identifier: "*.abb", Type: platform.AssetWildcard, Eligible: true},
+			{Identifier: "https://*.aws/*", Type: platform.AssetWildcard, Eligible: true},
+			{Identifier: "singlelabel", Type: platform.AssetWildcard, Eligible: true},
+			{Identifier: "_dmarc.example.com", Type: platform.AssetURL, Eligible: true},
+			{Identifier: "52.44.176.187", Type: platform.AssetURL, Eligible: true},
+			{Identifier: "-a.example.com", Type: platform.AssetURL, Eligible: true},
+			{Identifier: "a-.example.com", Type: platform.AssetURL, Eligible: true},
+			{Identifier: "a..example.com", Type: platform.AssetURL, Eligible: true},
+			{Identifier: "*.*.example.com", Type: platform.AssetWildcard, Eligible: true},
+			{Identifier: "foo*.example.com", Type: platform.AssetWildcard, Eligible: true},
+			{Identifier: strings.Repeat("a", 64) + ".example.com", Type: platform.AssetURL, Eligible: true},
 		},
 	}
 	got := ExtractTargets(prog)
-	wantWildcards := []string{"extra.com", "foo.com"}
-	wantHosts := []string{"api.foo.com", "bar.com"}
+	wantWildcards := []string{"abb", "aws", "extra.com", "foo.com"}
+	wantHosts := []string{"52.44.176.187", "_dmarc.example.com", "api.foo.com", "bar.com"}
 	if !reflect.DeepEqual(got.Wildcards, wantWildcards) {
 		t.Errorf("Wildcards = %v; want %v", got.Wildcards, wantWildcards)
 	}

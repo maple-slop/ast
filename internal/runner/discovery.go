@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/maple-slop/assets/internal/platform"
 	"github.com/maple-slop/assets/internal/store"
 	"github.com/maple-slop/assets/internal/tools"
 	"github.com/rs/zerolog/log"
@@ -31,7 +32,7 @@ var commonDNSWords = []string{
 
 func normalizeDiscoveredHost(s string) string {
 	s = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
-	if s == "" || strings.ContainsAny(s, "* :/@\\\t\n") || !strings.Contains(s, ".") {
+	if s == "" || platform.IsRedacted(s) || strings.ContainsAny(s, "* :/@\\\t\n") || !strings.Contains(s, ".") {
 		return ""
 	}
 	return s
@@ -262,16 +263,25 @@ func readDiscovery(path string) []Discovery {
 func cleanPriorEvidence(prior, current []Discovery, previousHosts []string) ([]Discovery, []string) {
 	hasSubfinderSource := map[string]bool{}
 	for _, item := range append(append([]Discovery(nil), prior...), current...) {
+		if platform.IsRedacted(item.Host) || platform.IsRedacted(item.Input) {
+			continue
+		}
 		if strings.HasPrefix(item.Source, "subfinder:") && item.Source != "subfinder:unknown" {
 			hasSubfinderSource[item.Host] = true
 		}
 	}
-	legacyOnly := map[string]bool{}
+	dropIfOnly := map[string]bool{}
 	realSource := map[string]bool{}
 	var kept []Discovery
 	for _, item := range prior {
+		if platform.IsRedacted(item.Host) || platform.IsRedacted(item.Input) {
+			if !platform.IsRedacted(item.Host) {
+				dropIfOnly[item.Host] = true
+			}
+			continue
+		}
 		if item.Source == sourceAlterxLegacy {
-			legacyOnly[item.Host] = true
+			dropIfOnly[item.Host] = true
 			continue
 		}
 		if item.Source == "subfinder:unknown" && hasSubfinderSource[item.Host] {
@@ -283,7 +293,10 @@ func cleanPriorEvidence(prior, current []Discovery, previousHosts []string) ([]D
 	}
 	var hosts []string
 	for _, host := range previousHosts {
-		if legacyOnly[host] && !realSource[host] {
+		if platform.IsRedacted(host) {
+			continue
+		}
+		if dropIfOnly[host] && !realSource[host] {
 			continue
 		}
 		hosts = append(hosts, host)

@@ -394,6 +394,32 @@ func (t Targets) IsEmpty() bool {
 	return len(t.Wildcards) == 0 && len(t.DirectHosts) == 0
 }
 
+// isValidTargetHost validates a target hostname (expected to be lowercased,
+// as returned by scopeHostname).
+func isValidTargetHost(host string, requireDot bool) bool {
+	if host == "" || len(host) > 253 || platform.IsRedacted(host) {
+		return false
+	}
+	if requireDot && !strings.Contains(host, ".") {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func ExtractTargets(prog platform.Program) Targets {
 	wcSeen := map[string]struct{}{}
 	hostSeen := map[string]struct{}{}
@@ -403,20 +429,21 @@ func ExtractTargets(prog platform.Program) Targets {
 			continue
 		}
 		ident := strings.TrimSpace(sc.Identifier)
-		if ident == "" {
+		if ident == "" || platform.IsRedacted(ident) {
 			continue
 		}
 		switch sc.Type {
 		case platform.AssetWildcard:
-			base := scopeHostname(ident)
-			base = strings.TrimPrefix(base, "*.")
-			if base == "" || strings.ContainsAny(base, "* :/") {
+			raw := scopeHostname(ident)
+			hadWildcardPrefix := strings.HasPrefix(raw, "*.")
+			base := strings.TrimPrefix(raw, "*.")
+			if !isValidTargetHost(base, !hadWildcardPrefix) {
 				continue
 			}
 			addUnique(&t.Wildcards, wcSeen, base)
 		case platform.AssetURL, platform.AssetAPI:
 			host := scopeHostname(ident)
-			if host == "" || strings.ContainsAny(host, "* :") {
+			if !isValidTargetHost(host, true) {
 				continue
 			}
 			addUnique(&t.DirectHosts, hostSeen, host)

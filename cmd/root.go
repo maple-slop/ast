@@ -668,6 +668,12 @@ func runScrape(ctx context.Context, cfg *config.Config) error {
 			log.Warn().Str("platform", plat).Msg("scrape returned 0 programs; keeping existing data")
 			continue
 		}
+		prev, err := st.ReadPrograms(plat)
+		if err != nil {
+			log.Warn().Err(err).Str("platform", plat).Msg("read previous programs failed; skipping scope preservation")
+		} else if preserved := platform.PreserveScopes(prev, programs); len(preserved) > 0 {
+			log.Info().Str("platform", plat).Int("count", len(preserved)).Strs("handles", preserved).Msg("preserved previous scopes for redacted/empty programs")
+		}
 		if err := st.WritePrograms(plat, programs); err != nil {
 			return fmt.Errorf("write %s: %w", plat, err)
 		}

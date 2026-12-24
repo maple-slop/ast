@@ -79,8 +79,30 @@ type briefResp struct {
 		Brief struct {
 			Name string `json:"name"`
 		} `json:"brief"`
+		Engagement struct {
+			State string `json:"state"`
+		} `json:"engagement"`
 		Scope []scopeGroup `json:"scope"`
 	} `json:"data"`
+	StatusLabel  string `json:"statusLabel"`
+	PausedReason string `json:"pausedReason"`
+}
+
+func isPausedBrief(b briefResp) bool {
+	state := strings.ToLower(strings.TrimSpace(b.Data.Engagement.State))
+	label := strings.ToLower(strings.TrimSpace(b.StatusLabel))
+	return strings.Contains(state, "pause") ||
+		strings.Contains(state, "suspend") ||
+		strings.Contains(label, "pause") ||
+		strings.Contains(label, "suspend") ||
+		strings.TrimSpace(b.PausedReason) != ""
+}
+
+func briefProgramName(briefName, fallback string) string {
+	if n := strings.TrimSpace(briefName); n != "" && !platform.IsRedacted(n) {
+		return n
+	}
+	return strings.TrimSpace(fallback)
 }
 
 type scopeGroup struct {
@@ -158,7 +180,8 @@ func (s *Scraper) fetchProgram(ctx context.Context, e engagement) (platform.Prog
 		return prog, nil
 	}
 
-	prog.Name = platform.FirstNonEmpty(brief.Data.Brief.Name, e.Name)
+	prog.Name = briefProgramName(brief.Data.Brief.Name, e.Name)
+	prog.Paused = isPausedBrief(brief)
 	for _, g := range brief.Data.Scope {
 		for _, t := range g.Targets {
 			identifier := platform.FirstNonEmpty(t.URI, t.Name, t.IPAddress)

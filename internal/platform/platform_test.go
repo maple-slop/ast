@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"reflect"
 	"testing"
 )
 
@@ -134,5 +135,137 @@ func TestSortPrograms(t *testing.T) {
 	}
 	if progs[2].Scopes == nil {
 		t.Errorf("expected nil scopes normalized to []")
+	}
+}
+
+func TestIsRedacted(t *testing.T) {
+	if !IsRedacted("████████") {
+		t.Fatal("expected full block string to be redacted")
+	}
+	if !IsRedacted("███.example.com") {
+		t.Fatal("expected dotted block string to be redacted")
+	}
+	if IsRedacted("example.com") {
+		t.Fatal("expected normal hostname not to be redacted")
+	}
+	if IsRedacted("") {
+		t.Fatal("expected empty string not to be redacted")
+	}
+}
+
+func TestHasOnlyRedactedScopes(t *testing.T) {
+	cases := []struct {
+		name   string
+		scopes []Scope
+		want   bool
+	}{
+		{"empty", nil, false},
+		{"blank only", []Scope{{Identifier: "  "}}, true},
+		{"all redacted", []Scope{{Identifier: "████"}, {Identifier: "██████"}}, true},
+		{"blank and redacted", []Scope{{Identifier: "  "}, {Identifier: "████"}}, true},
+		{"mixed", []Scope{{Identifier: "████"}, {Identifier: "example.com"}}, false},
+		{"all normal", []Scope{{Identifier: "example.com"}}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HasOnlyRedactedScopes(tc.scopes); got != tc.want {
+				t.Fatalf("HasOnlyRedactedScopes() = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPreserveScopes(t *testing.T) {
+	prev := []Program{
+		{
+			Handle: "Redacted",
+			Scopes: []Scope{
+				{Identifier: "a.example.com", Type: AssetURL, Eligible: true},
+				{Identifier: "  ", Type: AssetURL, Eligible: true},
+				{Identifier: "████", Type: AssetURL, Eligible: true},
+				{Identifier: "b.example.com", Type: AssetURL, Eligible: false},
+			},
+		},
+		{
+			Handle: "empty-paused",
+			Scopes: []Scope{{Identifier: "c.example.com", Type: AssetURL, Eligible: true}},
+		},
+		{
+			Handle: "empty-open",
+			Scopes: []Scope{{Identifier: "cleared.example.com", Type: AssetURL, Eligible: true}},
+		},
+		{
+			Handle: "prev-redacted",
+			Scopes: []Scope{{Identifier: "████", Type: AssetURL, Eligible: true}},
+		},
+		{
+			Handle: "fresh",
+			Scopes: []Scope{{Identifier: "old.example.com", Type: AssetURL, Eligible: true}},
+		},
+	}
+	next := []Program{
+		{
+			Handle: "redacted",
+			Scopes: []Scope{{Identifier: "████████", Type: AssetURL, Eligible: true}},
+		},
+		{
+			Handle: "empty-paused",
+			Paused: true,
+			Scopes: nil,
+		},
+		{
+			Handle: "empty-open",
+			Paused: false,
+			Scopes: nil,
+		},
+		{
+			Handle: "prev-redacted",
+			Scopes: []Scope{{Identifier: "████", Type: AssetURL, Eligible: true}},
+		},
+		{
+			Handle: "fresh",
+			Scopes: []Scope{{Identifier: "new.example.com", Type: AssetURL, Eligible: true}},
+		},
+		{
+			Handle: "brand-new",
+			Scopes: nil,
+		},
+	}
+
+	preserved := PreserveScopes(prev, next)
+	wantPreserved := []string{"empty-paused", "redacted"}
+	if !reflect.DeepEqual(preserved, wantPreserved) {
+		t.Fatalf("preserved = %v; want %v", preserved, wantPreserved)
+	}
+
+	wantRedacted := []Scope{
+		{Identifier: "a.example.com", Type: AssetURL, Eligible: true},
+		{Identifier: "b.example.com", Type: AssetURL, Eligible: false},
+	}
+	if !reflect.DeepEqual(next[0].Scopes, wantRedacted) {
+		t.Fatalf("next[0].Scopes = %+v; want %+v", next[0].Scopes, wantRedacted)
+	}
+
+	// Mutating next[0].Scopes must not mutate prev[0].Scopes.
+	next[0].Scopes[0].Identifier = "mutated.example.com"
+	if prev[0].Scopes[0].Identifier != "a.example.com" {
+		t.Fatalf("prev slice was aliased and mutated: %+v", prev[0].Scopes)
+	}
+
+	wantEmptyPaused := []Scope{{Identifier: "c.example.com", Type: AssetURL, Eligible: true}}
+	if !reflect.DeepEqual(next[1].Scopes, wantEmptyPaused) {
+		t.Fatalf("next[1].Scopes = %+v; want %+v", next[1].Scopes, wantEmptyPaused)
+	}
+	if len(next[2].Scopes) != 0 {
+		t.Fatalf("expected unpaused empty program not to preserve scopes, got %+v", next[2].Scopes)
+	}
+	if !HasOnlyRedactedScopes(next[3].Scopes) {
+		t.Fatalf("expected prev-redacted to remain redacted, got %+v", next[3].Scopes)
+	}
+	if next[4].Scopes[0].Identifier != "new.example.com" {
+		t.Fatalf("expected fresh program scopes unchanged, got %+v", next[4].Scopes)
+	}
+	if len(next[5].Scopes) != 0 {
+		t.Fatalf("expected brand-new program scopes empty, got %+v", next[5].Scopes)
 	}
 }
