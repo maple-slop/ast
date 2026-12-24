@@ -29,6 +29,7 @@ Examples:
   scripts/compile_scope.py --tsv                    # host<TAB>platform/handle<TAB>reward<TAB>source
   scripts/compile_scope.py --platform hackerone --platform intigriti --no-enum
   scripts/compile_scope.py --resolved               # only hosts that resolved (wildcard answers excluded)
+  scripts/compile_scope.py --enum-fallback          # also fall back to enum/ for paused/redacted zero-rule programs
 """
 from __future__ import annotations
 
@@ -294,10 +295,20 @@ def pattern_regex(pat: str, subdomains: bool) -> re.Pattern:
 
 
 class Program:
-    __slots__ = ("root", "key", "name", "private", "incl", "excl")
+    __slots__ = ("root", "key", "name", "private", "paused", "redacted", "fallback_bounty", "incl", "excl")
 
-    def __init__(self, root: Path, key: str, name: str, private: bool = False):
+    def __init__(
+        self,
+        root: Path,
+        key: str,
+        name: str,
+        private: bool = False,
+        paused: bool = False,
+        redacted: bool = False,
+        fallback_bounty: bool = False,
+    ):
         self.root, self.key, self.name, self.private = root, key, name, private
+        self.paused, self.redacted, self.fallback_bounty = paused, redacted, fallback_bounty
         self.incl = []  # (pattern, subdomains, regex, bounty, path_only)
         self.excl = []  # (pattern, regex)
 
@@ -321,6 +332,125 @@ def specificity(pat: str) -> tuple[int, int, int]:
     return ("*" not in pat, sum("*" not in l for l in labels), len(pat.replace("*", "")))
 
 
+def has_redacted_web_scopes(prog: dict) -> bool:
+    """True when a program has web scopes and every non-blank web identifier is redacted."""
+    web_scopes = [sc for sc in (prog.get("scopes") or []) if sc.get("type") in WEB_TYPES]
+    if not web_scopes:
+        return False
+    has_block = False
+    for sc in web_scopes:
+        ident = (sc.get("identifier") or "").strip()
+        if not ident:
+            continue
+        if "█" not in ident:
+            return False
+        has_block = True
+    return has_block
+
+
+def enum_fallback_eligible(paused: bool, redacted: bool, has_rules: bool) -> bool:
+    """Whether a zero-rule program qualifies for enum/ fallback (paused or redacted only)."""
+    return (paused or redacted) and not has_rules
+
+
+def _clean_fallback_host(raw: str, strip_wildcard: bool = False) -> str:
+    s = (raw or "").strip().lower().rstrip(".")
+    if strip_wildcard:
+        if s.startswith("*."):
+            s = s[2:]
+        if s in PUBLIC_TLDS:
+            return ""
+    if not s or "█" in s or not HOST_RE.match(s):
+        return ""
+    return s
+
+
+def load_enum_fallback(
+    targets: list[tuple[Path, str, str]],
+    preloaded_contents: dict[str, str] | None = None,
+) -> dict[tuple[Path, str], dict]:
+    """Load clean meta.json wildcards/direct_hosts and hostnames.txt sets for target programs.
+
+    targets is a list of (root, platform, handle). Returns {(root, "plat/handle"): {...}}.
+    Reuses preloaded_contents (keyed by logical file path) when provided to avoid re-reading files.
+    """
+    if not targets:
+        return {}
+
+    preloaded = preloaded_contents or {}
+    found_dirs: dict[tuple[Path, str], Path] = {}
+    missing_by_root: dict[Path, dict[str, str]] = collections.defaultdict(dict)
+
+    for root, plat, handle in targets:
+        key = f"{plat}/{handle}"
+        d = root / "enum" / plat / handle
+        if data_exists(str(d / "meta.json")) or data_exists(str(d / "hostnames.txt")):
+            found_dirs[(root, key)] = d
+        else:
+            missing_by_root[root][key.lower()] = key
+
+    # Case-insensitive directory fallback for nested/differently-cased dirs without decompressing meta.json.
+    for root, missing_map in missing_by_root.items():
+        if not (root / "enum").is_dir():
+            continue
+        for name in ("meta.json", "hostnames.txt"):
+            for f, plat, rel_handle in program_files(root / "enum", name):
+                low = f"{plat}/{rel_handle}".lower()
+                if low in missing_map:
+                    key = missing_map[low]
+                    if (root, key) not in found_dirs:
+                        found_dirs[(root, key)] = Path(os.path.dirname(f))
+
+    to_read: list[str] = []
+    for d in found_dirs.values():
+        for name in ("meta.json", "hostnames.txt"):
+            p = str(d / name)
+            if p not in preloaded and data_exists(p):
+                to_read.append(p)
+    contents = dict(preloaded)
+    if to_read:
+        contents.update(read_data_many(list(set(to_read))))
+
+    result: dict[tuple[Path, str], dict] = {}
+    for tk, d in found_dirs.items():
+        wildcards: set[str] = set()
+        direct_hosts: set[str] = set()
+        hosts: set[str] = set()
+
+        mp = str(d / "meta.json")
+        if mp in contents:
+            try:
+                meta = json.loads(contents[mp])
+            except (ValueError, TypeError):
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            for w in meta.get("wildcards") or []:
+                cw = _clean_fallback_host(w, strip_wildcard=True)
+                if cw:
+                    wildcards.add(cw)
+            for h in meta.get("direct_hosts") or []:
+                ch = _clean_fallback_host(h)
+                if ch:
+                    direct_hosts.add(ch)
+
+        hp = str(d / "hostnames.txt")
+        if hp in contents:
+            for line in contents[hp].splitlines():
+                ch = _clean_fallback_host(line)
+                if ch:
+                    hosts.add(ch)
+
+        if wildcards or direct_hosts or hosts:
+            result[tk] = {
+                "dir": str(d),
+                "wildcards": sorted(wildcards),
+                "direct_hosts": sorted(direct_hosts),
+                "hosts": hosts,
+            }
+    return result
+
+
 def load_programs(
     platforms: set[str] | None,
     include_paused: bool = False,
@@ -336,14 +466,23 @@ def load_programs(
             for p in json.loads(read_data(f)):
                 if platforms and p.get("platform") not in platforms:
                     continue
-                if p.get("paused") and not include_paused:
+                is_paused = bool(p.get("paused"))
+                if is_paused and not include_paused:
                     continue  # not accepting submissions
                 is_priv = bool(p.get("private")) or default_private
                 if public_only and is_priv:
                     continue
                 if private_only and not is_priv:
                     continue
-                pr = Program(root, f"{p['platform']}/{p['handle']}", p.get("name") or "", private=is_priv)
+                pr = Program(
+                    root,
+                    f"{p['platform']}/{p['handle']}",
+                    p.get("name") or "",
+                    private=is_priv,
+                    paused=is_paused,
+                    redacted=has_redacted_web_scopes(p),
+                    fallback_bounty=asset_reward(p, {}),
+                )
                 for sc in p.get("scopes") or []:
                     if sc.get("type") not in WEB_TYPES:
                         continue
@@ -1025,6 +1164,9 @@ def main() -> int:
     ap.add_argument("--platform", action="append", help="restrict to platform(s); repeatable")
     ap.add_argument("--include-paused", action="store_true",
                     help="include programs that are paused (listed, but not accepting submissions)")
+    ap.add_argument("--enum-fallback", action="store_true",
+                    help="for paused/redacted programs with no usable web scopes, fall back to enum/ meta.json "
+                         "and hostnames.txt (implies --include-paused; out-of-scope rules unavailable)")
     ap.add_argument("--no-enum", action="store_true", help="don't add hosts from results/enum/*/hostnames.txt")
     ap.add_argument("--keep-shared", action="store_true",
                     help="keep shared-platform hosts (github.com, npmjs.com, app stores…) from path-only scopes")
@@ -1057,11 +1199,13 @@ def main() -> int:
 
     if args.public_only and args.private_only:
         ap.error("--public-only and --private-only cannot be used together")
+    if args.enum_fallback and args.no_enum:
+        ap.error("--enum-fallback and --no-enum cannot be used together")
 
     roots = resolve_roots(args.results_dir, args.public_only, args.private_only)
     progs = load_programs(
         set(args.platform) if args.platform else None,
-        args.include_paused,
+        args.include_paused or args.enum_fallback,
         roots=roots,
         public_only=args.public_only,
         private_only=args.private_only,
@@ -1120,6 +1264,7 @@ def main() -> int:
         dns_records, snapshots, wc_zones = load_dns_snapshots(roots)
 
     dir_to_prog: dict[str, str] | None = None
+    enum_contents: dict[str, str] = {}
     if args.mode == "hosts" and not args.no_enum:
         dir_to_prog = {}
         enum_entries: list[tuple[Path, str, str, str]] = []
@@ -1151,6 +1296,52 @@ def main() -> int:
                 rules = [r for r in rules if not (r[4] and h in SHARED_HOSTS and not args.keep_shared)]
                 if rules:
                     add(h, pr, any(r[3] for r in rules), "enum")
+
+    if args.enum_fallback:
+        fb_progs = [
+            pr for pr in progs
+            if enum_fallback_eligible(pr.paused, pr.redacted, bool(pr.incl or pr.excl))
+            and (not args.bounty_only or pr.fallback_bounty)
+        ]
+        fb_targets = [(pr.root, *pr.key.split("/", 1)) for pr in fb_progs if "/" in pr.key]
+        fb_data = load_enum_fallback(fb_targets, preloaded_contents=enum_contents)
+        fb_used = 0
+        for pr in fb_progs:
+            fb = fb_data.get((pr.root, pr.key))
+            if not fb:
+                continue
+            added = False
+            if args.mode == "wildcards":
+                for w in fb["wildcards"]:
+                    add(w, pr, pr.fallback_bounty, "enum-fallback")
+                    added = True
+            elif args.mode == "patterns":
+                for w in fb["wildcards"]:
+                    add("*." + w, pr, pr.fallback_bounty, "enum-fallback")
+                    added = True
+                for h in fb["direct_hosts"]:
+                    add(h, pr, pr.fallback_bounty, "enum-fallback")
+                    added = True
+            elif args.mode == "hosts":
+                for h in set(fb["wildcards"]) | set(fb["direct_hosts"]) | fb["hosts"]:
+                    if args.resolved and h not in dns_records:
+                        continue
+                    if h in SHARED_HOSTS and not args.keep_shared:
+                        continue
+                    add(h, pr, pr.fallback_bounty, "enum-fallback")
+                    added = True
+                if added:
+                    if dir_to_prog is None:
+                        dir_to_prog = {}
+                    dir_to_prog[fb["dir"]] = pr.key
+            if added:
+                fb_used += 1
+        if fb_used:
+            print(
+                f"[compile_scope] --enum-fallback: included {fb_used} paused/redacted program"
+                f"{'s' if fb_used != 1 else ''} without live scope rules (out-of-scope rules unavailable)",
+                file=sys.stderr,
+            )
 
     if args.resolved and args.mode == "hosts":
         missing = sorted({k for e in out.values() for k in e["progs"]} - snapshots)
