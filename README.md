@@ -92,12 +92,12 @@ assets readme
 
 | Platform | Programs |
 |----------|---------:|
-| HackerOne | 591 |
+| HackerOne | 590 |
 | Bugcrowd | 296 |
 | Intigriti | 166 |
 | YesWeHack | 47 |
 | HackenProof | 299 |
-| Independent | 247 |
+| Independent | 248 |
 | **Total** | **1646** |
 
 Data is kept on the `data` branch, not on `main`. Every file is zstd-compressed (`<name>.zst`), and the branch holds a single commit that each CI run replaces, so the repository does not grow with every update.
