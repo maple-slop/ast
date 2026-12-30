@@ -3,6 +3,7 @@ package dnscheck
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -375,5 +376,129 @@ func TestReadHostsSkipsRedacted(t *testing.T) {
 	}
 	if strings.Join(got, ",") != "good.example.com,other.example.com" {
 		t.Fatalf("readHosts = %v; want [good.example.com other.example.com]", got)
+	}
+}
+
+// rotatingZone answers names under zone from a rotating list: the answer sets
+// come in the order of answers, one per lookup of a random probe name.
+func rotatingZone(zone string, exact map[string]Record, answers func(probe int) string) (ResolveFunc, *int) {
+	probes := 0
+	return func(_ context.Context, hosts []string) (map[string]Record, error) {
+		out := map[string]Record{}
+		for _, h := range hosts {
+			if r, ok := exact[h]; ok {
+				r.Host = h
+				out[h] = r
+			} else if strings.HasPrefix(h, "wc-") && strings.HasSuffix(h, "."+zone) {
+				out[h] = Record{Host: h, A: []string{answers(probes)}}
+				probes++
+			}
+		}
+		return out, nil
+	}, &probes
+}
+
+func TestRunProbesLargeWildcardZonesMore(t *testing.T) {
+	// The zone gives a rare answer that the first three probes do not see.
+	answers := func(i int) string {
+		if i == 9 {
+			return "9.9.9.2"
+		}
+		return "9.9.9.1"
+	}
+	run := func(t *testing.T, n int, rare string) ([]string, int) {
+		root := t.TempDir()
+		enum, out := filepath.Join(root, "enum"), filepath.Join(root, "dns")
+		exact := map[string]Record{}
+		var hosts []string
+		for i := 0; i < n; i++ {
+			h := fmt.Sprintf("t%03d.cdn.example", i)
+			hosts = append(hosts, h)
+			exact[h] = Record{A: []string{"9.9.9.1"}}
+		}
+		exact[hosts[0]] = Record{A: []string{rare}}
+		writeHosts(t, enum, "h1", "p", hosts...)
+		resolve, probes := rotatingZone("cdn.example", exact, answers)
+		if _, err := Run(context.Background(), Config{EnumDir: enum, OutDir: out, Resolve: resolve}); err != nil {
+			t.Fatal(err)
+		}
+		return readLines(t, filepath.Join(out, "h1", "p", "resolved.txt")), *probes
+	}
+	if got, n := run(t, 50, "9.9.9.2"); len(got) != 0 || n != 50 {
+		t.Errorf("large zone: resolved = %v after %d probes; want none after 50", got, n)
+	}
+	if got, n := run(t, 250, "8.8.8.8"); strings.Join(got, ",") != "t000.cdn.example" || n != maxProbesPerZone {
+		t.Errorf("real host: resolved = %v after %d probes; want it kept after %d", got, n, maxProbesPerZone)
+	}
+	if _, n := run(t, 50, "9.9.9.1"); n != probesPerZone {
+		t.Errorf("explained zone got %d probes, want %d", n, probesPerZone)
+	}
+	if _, n := run(t, minHostsExtraProbes-1, "9.9.9.2"); n != probesPerZone {
+		t.Errorf("small zone got %d probes, want %d", n, probesPerZone)
+	}
+}
+
+func TestRunPoolsWildcardAnswersAcrossChunks(t *testing.T) {
+	root := t.TempDir()
+	enum, out := filepath.Join(root, "enum"), filepath.Join(root, "dns")
+	writeHosts(t, enum, "h1", "p", "a.cdn.example", "b.cdn.example", "c.cdn.example", "d.cdn.example")
+	exact := map[string]Record{
+		"a.cdn.example": {A: []string{"9.9.9.2"}}, // only seen by chunk 2's probes
+		"b.cdn.example": {A: []string{"8.8.8.8"}}, // a real host
+		"c.cdn.example": {A: []string{"9.9.9.2"}},
+		"d.cdn.example": {A: []string{"9.9.9.1"}}, // only seen by chunk 1's probes
+	}
+	resolve, _ := rotatingZone("cdn.example", exact, func(i int) string {
+		if i < probesPerZone {
+			return "9.9.9.1"
+		}
+		return "9.9.9.2"
+	})
+	// Stop after the first chunk, so the pool must survive in progress.json.
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg := Config{EnumDir: enum, OutDir: out, ChunkHosts: 2, Resolve: func(c context.Context, hosts []string) (map[string]Record, error) {
+		if strings.HasPrefix(hosts[0], "wc-") {
+			cancel()
+		}
+		return resolve(c, hosts)
+	}}
+	if _, err := Run(ctx, cfg); err == nil {
+		t.Fatal("run 1 should stop with the context error")
+	}
+	dir := filepath.Join(out, "h1", "p")
+	if p := readProgress(dir); p == nil || p.Wildcards["cdn.example"] == nil || !p.Wildcards["cdn.example"].ips["9.9.9.1"] {
+		t.Fatalf("progress = %+v, want the wildcard answers saved", p)
+	}
+	cfg.Resolve = resolve
+	if _, err := Run(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(readLines(t, filepath.Join(dir, "resolved.txt")), ","); got != "b.cdn.example" {
+		t.Fatalf("resolved = %s, want b.cdn.example", got)
+	}
+}
+
+func TestMatchesWildcardAncestors(t *testing.T) {
+	pool := func(ips ...string) *wildcard {
+		w := newWildcard()
+		for _, ip := range ips {
+			w.ips[ip] = true
+		}
+		return w
+	}
+	wild := map[string]*wildcard{
+		"x.example":     pool("1.1.1.1", "1.1.1.2"),
+		"id.x.example":  pool("1.1.1.1"), // answered by *.x.example
+		"own.x.example": pool("5.5.5.5"), // has a wildcard of its own
+	}
+	r := Record{A: []string{"1.1.1.2"}}
+	for host, want := range map[string]bool{
+		"account.id.x.example": true,
+		"a.own.x.example":      false,
+		"a.none.x.example":     false, // none.x.example has no wildcard
+	} {
+		if got := matchesWildcard(host, r, wild); got != want {
+			t.Errorf("matchesWildcard(%s) = %v, want %v", host, got, want)
+		}
 	}
 }

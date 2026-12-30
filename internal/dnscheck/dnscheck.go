@@ -12,7 +12,8 @@
 // A program with more hosts than fit in one chunk is checked over several
 // chunks, and runs: until its check is done, partial.jsonl and progress.json
 // in the same folder hold what is done so far, and the previous snapshot
-// stays in place.
+// stays in place. The wildcard answers seen by every chunk are pooled in
+// progress.json, and all of the program's hosts are matched against the pool.
 package dnscheck
 
 import (
@@ -87,6 +88,8 @@ type Config struct {
 type Progress struct {
 	StartedAt time.Time `json:"started_at"`
 	Cursor    string    `json:"cursor"`
+	// Wildcards holds the wildcard answers seen so far, by zone.
+	Wildcards map[string]*wildcard `json:"wildcards,omitempty"`
 }
 
 type program struct {
@@ -245,21 +248,30 @@ func checkChunk(ctx context.Context, cfg Config, chunk []slice) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("wildcard probes: %w", err)
 	}
-	for h, r := range got {
-		r.Wildcard = isWildcard(r, wild[parent(h)])
-		got[h] = r
-	}
 
 	written, finished := 0, 0
 	now := cfg.Now().UTC()
 	for _, s := range chunk {
 		dir := filepath.Join(cfg.OutDir, s.prog.platform, s.prog.dir)
 		recs := map[string]Record{}
+		pool := map[string]*wildcard{}
 		if s.partial {
 			recs = readRecords(filepath.Join(dir, "partial.jsonl"))
+			if saved := readProgress(dir); saved != nil {
+				mergeWildcards(pool, saved.Wildcards)
+			}
 		}
+		mergeWildcards(pool, wildcardsFor(s.hosts, wild))
 		for _, h := range s.hosts {
 			if r, ok := got[h]; ok {
+				recs[h] = r
+			}
+		}
+		// Earlier chunks' hosts are matched again: this chunk's probes may
+		// have seen answers that theirs missed.
+		for h, r := range recs {
+			if !r.Wildcard && matchesWildcard(h, r, pool) {
+				r.Wildcard = true
 				recs[h] = r
 			}
 		}
@@ -267,7 +279,7 @@ func checkChunk(ctx context.Context, cfg Config, chunk []slice) (int, error) {
 			if err := writeRecords(filepath.Join(dir, "partial.jsonl"), recs); err != nil {
 				return written, err
 			}
-			if err := writeJSON(filepath.Join(dir, "progress.json"), Progress{StartedAt: s.started, Cursor: s.hosts[len(s.hosts)-1]}); err != nil {
+			if err := writeJSON(filepath.Join(dir, "progress.json"), Progress{StartedAt: s.started, Cursor: s.hosts[len(s.hosts)-1], Wildcards: pool}); err != nil {
 				return written, err
 			}
 			continue
@@ -334,40 +346,164 @@ func heldBack(prev, cur Meta) bool {
 	return cur.Resolved*2 < prev.Resolved && cur.Hosts*5 >= prev.Hosts*4
 }
 
-// wildcard is the answer a zone gives for names that do not exist.
+// wildcard is the answers a zone gives for names that do not exist.
 type wildcard struct {
 	ips    map[string]bool
 	cnames map[string]bool
 }
 
-const probesPerZone = 3
+type wildcardJSON struct {
+	IPs    []string `json:"ips,omitempty"`
+	CNAMEs []string `json:"cnames,omitempty"`
+}
 
-// wildcardAnswers looks up random names under the parent of every resolving
-// host and returns the answers of the zones that have a wildcard record.
-func wildcardAnswers(ctx context.Context, resolve ResolveFunc, got map[string]Record) (map[string]*wildcard, error) {
-	probeZone := map[string]string{}
-	var probes []string
-	zones := map[string]bool{}
-	for h := range got {
-		z := parent(h)
-		if z == "" || zones[z] {
+func newWildcard() *wildcard {
+	return &wildcard{ips: map[string]bool{}, cnames: map[string]bool{}}
+}
+
+func (w *wildcard) MarshalJSON() ([]byte, error) {
+	return json.Marshal(wildcardJSON{IPs: sortedKeys(w.ips), CNAMEs: sortedKeys(w.cnames)})
+}
+
+func (w *wildcard) UnmarshalJSON(raw []byte) error {
+	var v wildcardJSON
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return err
+	}
+	*w = *newWildcard()
+	for _, ip := range v.IPs {
+		w.ips[ip] = true
+	}
+	for _, c := range v.CNAMEs {
+		w.cnames[c] = true
+	}
+	return nil
+}
+
+func (w *wildcard) merge(o *wildcard) {
+	for ip := range o.ips {
+		w.ips[ip] = true
+	}
+	for c := range o.cnames {
+		w.cnames[c] = true
+	}
+}
+
+// overlaps reports whether the two zones share a wildcard answer.
+func (w *wildcard) overlaps(o *wildcard) bool {
+	for ip := range w.ips {
+		if o.ips[ip] {
+			return true
+		}
+	}
+	for c := range w.cnames {
+		if o.cnames[c] {
+			return true
+		}
+	}
+	return false
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// mergeWildcards adds the answers in src to dst, without sharing them.
+func mergeWildcards(dst, src map[string]*wildcard) {
+	for z, w := range src {
+		if w == nil {
 			continue
 		}
-		zones[z] = true
-		for i := 0; i < probesPerZone; i++ {
+		if dst[z] == nil {
+			dst[z] = newWildcard()
+		}
+		dst[z].merge(w)
+	}
+}
+
+// wildcardsFor returns the entries of wild for the zones above hosts.
+func wildcardsFor(hosts []string, wild map[string]*wildcard) map[string]*wildcard {
+	out := map[string]*wildcard{}
+	for _, h := range hosts {
+		for z := parent(h); z != ""; z = parent(z) {
+			if w := wild[z]; w != nil {
+				out[z] = w
+			}
+		}
+	}
+	return out
+}
+
+const (
+	probesPerZone = 3
+	// A CDN rotates its answers, so a few probes miss the rarer ones. A
+	// wildcard zone with at least minHostsExtraProbes hosts, some of them not
+	// explained by the first probes, gets one probe per host up to
+	// maxProbesPerZone: enough to see an answer given 3% of the time.
+	minHostsExtraProbes = 10
+	maxProbesPerZone    = 200
+)
+
+// wildcardAnswers looks up random names under every zone above the resolving
+// hosts and returns the answers of the zones that have a wildcard record.
+func wildcardAnswers(ctx context.Context, resolve ResolveFunc, got map[string]Record) (map[string]*wildcard, error) {
+	counts := map[string]int{}
+	for h := range got {
+		for z := parent(h); z != "" && counts[z] == 0; z = parent(z) {
+			counts[z] = probesPerZone
+		}
+	}
+	out := map[string]*wildcard{}
+	if err := probeZones(ctx, resolve, counts, out); err != nil {
+		return nil, err
+	}
+
+	hosts, unexplained := map[string]int{}, map[string]bool{}
+	for h, r := range got {
+		matched := matchesWildcard(h, r, out)
+		for z := parent(h); out[z] != nil; z = parent(z) {
+			hosts[z]++
+			if !matched {
+				unexplained[z] = true
+			}
+		}
+	}
+	extra := map[string]int{}
+	for z := range unexplained {
+		if hosts[z] >= minHostsExtraProbes {
+			extra[z] = min(hosts[z], maxProbesPerZone) - probesPerZone
+		}
+	}
+	if err := probeZones(ctx, resolve, extra, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// probeZones looks up counts[zone] random names under each zone and adds the
+// answers to out.
+func probeZones(ctx context.Context, resolve ResolveFunc, counts map[string]int, out map[string]*wildcard) error {
+	probeZone := map[string]string{}
+	var probes []string
+	for z, n := range counts {
+		for i := 0; i < n; i++ {
 			name := randomLabel() + "." + z
 			probeZone[name] = z
 			probes = append(probes, name)
 		}
 	}
-	out := map[string]*wildcard{}
 	if len(probes) == 0 {
-		return out, nil
+		return nil
 	}
 	sort.Strings(probes)
 	res, err := resolve(ctx, probes)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	for name, r := range res {
 		z := probeZone[name]
@@ -376,10 +512,13 @@ func wildcardAnswers(ctx context.Context, resolve ResolveFunc, got map[string]Re
 		}
 		w := out[z]
 		if w == nil {
-			w = &wildcard{ips: map[string]bool{}, cnames: map[string]bool{}}
+			w = newWildcard()
 			out[z] = w
 		}
-		for _, ip := range append(append([]string(nil), r.A...), r.AAAA...) {
+		for _, ip := range r.A {
+			w.ips[ip] = true
+		}
+		for _, ip := range r.AAAA {
 			w.ips[ip] = true
 		}
 		if n := len(r.CNAME); n > 0 {
@@ -387,7 +526,30 @@ func wildcardAnswers(ctx context.Context, resolve ResolveFunc, got map[string]Re
 			w.cnames[r.CNAME[n-1]] = true
 		}
 	}
-	return out, nil
+	return nil
+}
+
+// matchesWildcard reports whether a host's answer is a wildcard answer of its
+// zone. *.example.com also answers for a.b.example.com when b.example.com does
+// not exist, so the zones above count too, but only while each one has a
+// wildcard and the host's own zone gives some of the same answers. A zone
+// without a wildcard is never matched against the zones above it, even when it
+// shares CDN addresses with them.
+func matchesWildcard(host string, r Record, wild map[string]*wildcard) bool {
+	z := parent(host)
+	own := wild[z]
+	if own == nil {
+		return false
+	}
+	if isWildcard(r, own) {
+		return true
+	}
+	for z = parent(z); wild[z] != nil; z = parent(z) {
+		if own.overlaps(wild[z]) && isWildcard(r, wild[z]) {
+			return true
+		}
+	}
+	return false
 }
 
 // isWildcard reports whether a host's answer is its zone's wildcard answer:
@@ -474,11 +636,7 @@ func listPrograms(cfg Config) ([]program, error) {
 			if err != nil || json.Unmarshal(raw, &p.meta) != nil || p.meta.CheckedAt.IsZero() {
 				p.never = true
 			}
-			var prog Progress
-			if raw, err := store.ReadData(filepath.Join(cfg.OutDir, pl.Name(), d, "progress.json")); err == nil &&
-				json.Unmarshal(raw, &prog) == nil && prog.Cursor != "" {
-				p.progress = &prog
-			}
+			p.progress = readProgress(filepath.Join(cfg.OutDir, pl.Name(), d))
 			out = append(out, p)
 		}
 	}
@@ -577,6 +735,19 @@ func readHosts(path string) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// readProgress returns the unfinished check in dir, or nil if there is none.
+func readProgress(dir string) *Progress {
+	raw, err := store.ReadData(filepath.Join(dir, "progress.json"))
+	if err != nil {
+		return nil
+	}
+	var p Progress
+	if json.Unmarshal(raw, &p) != nil || p.Cursor == "" {
+		return nil
+	}
+	return &p
 }
 
 func readRecords(path string) map[string]Record {
