@@ -39,6 +39,7 @@ import concurrent.futures
 import fnmatch
 import glob
 import ipaddress
+import itertools
 import json
 import math
 import os
@@ -46,6 +47,7 @@ import re
 import socket
 import subprocess
 import sys
+from collections.abc import Container, Iterator
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -143,6 +145,25 @@ def read_data_many(paths: list[str]) -> dict[str, str]:
     workers = min(16, len(paths), max(4, (os.cpu_count() or 4) * 2))
     with concurrent.futures.ThreadPoolExecutor(workers) as ex:
         return dict(zip(paths, ex.map(read_data, paths)))
+
+
+def iter_data(paths: list[str]) -> Iterator[tuple[str, str]]:
+    """Yield (path, text) in order, reading only a few files ahead, so that memory use does not
+    grow with the number of files."""
+    ahead = max(4, (os.cpu_count() or 4) * 2)
+    with concurrent.futures.ThreadPoolExecutor(ahead) as ex:
+        pending: collections.deque = collections.deque()
+        todo = iter(paths)
+        for path in itertools.islice(todo, ahead):
+            pending.append((path, ex.submit(read_data, path)))
+        while pending:
+            path, future = pending.popleft()
+            text = future.result()
+            del future
+            for nxt in itertools.islice(todo, 1):
+                pending.append((nxt, ex.submit(read_data, nxt)))
+            yield path, text
+            del text
 
 
 def data_glob(pattern: str) -> list[str]:
@@ -367,17 +388,14 @@ def _clean_fallback_host(raw: str, strip_wildcard: bool = False) -> str:
 
 def load_enum_fallback(
     targets: list[tuple[Path, str, str]],
-    preloaded_contents: dict[str, str] | None = None,
 ) -> dict[tuple[Path, str], dict]:
     """Load clean meta.json wildcards/direct_hosts and hostnames.txt sets for target programs.
 
     targets is a list of (root, platform, handle). Returns {(root, "plat/handle"): {...}}.
-    Reuses preloaded_contents (keyed by logical file path) when provided to avoid re-reading files.
     """
     if not targets:
         return {}
 
-    preloaded = preloaded_contents or {}
     found_dirs: dict[tuple[Path, str], Path] = {}
     missing_by_root: dict[Path, dict[str, str]] = collections.defaultdict(dict)
 
@@ -405,11 +423,9 @@ def load_enum_fallback(
     for d in found_dirs.values():
         for name in ("meta.json", "hostnames.txt"):
             p = str(d / name)
-            if p not in preloaded and data_exists(p):
+            if data_exists(p):
                 to_read.append(p)
-    contents = dict(preloaded)
-    if to_read:
-        contents.update(read_data_many(list(set(to_read))))
+    contents = read_data_many(list(set(to_read)))
 
     result: dict[tuple[Path, str], dict] = {}
     for tk, d in found_dirs.items():
@@ -974,6 +990,26 @@ def load_tlds(path: str | None) -> list[str]:
     return [l.strip().lower().lstrip(".") for l in open(path) if l.strip() and not l.startswith("#")]
 
 
+class DnsRecords(dict):
+    """host -> {'a': [...], 'aaaa': [...], 'cname': [...]}, or {} for a host from resolved.txt.
+
+    There are millions of hosts, so values are stored as raw JSON lines (b"" for none) and
+    decoded by [] and get() only. values() and items() return the raw lines.
+    """
+
+    __slots__ = ()
+
+    def __getitem__(self, host: str) -> dict:
+        raw = super().__getitem__(host)
+        if not raw:
+            return {}
+        r = json.loads(raw)
+        return {k: r.get(k) or [] for k in ("a", "aaaa", "cname")}
+
+    def get(self, host, default=None):
+        return self[host] if host in self else default
+
+
 def load_dns_snapshots(
     roots: list[tuple[Path, bool]] | None = None,
 ) -> tuple[dict[str, dict], set[str], dict[str, tuple[set[str], set[str]]]]:
@@ -1007,23 +1043,23 @@ def load_dns_snapshots(
             if data_exists(meta):
                 meta_paths.append(meta)
 
-    to_read = [e[1] for e in jsonl_entries] + [e[1] for e in txt_entries] + list(set(meta_paths))
-    contents = read_data_many(to_read)
+    metas = read_data_many(list(set(meta_paths)))
 
-    records: dict[str, dict] = {}
+    records = DnsRecords()
     progs: set[str] = set()
     wc_zones: dict[str, tuple[set[str], set[str]]] = {}
 
     def resolved_handle(root: Path, plat: str, handle: str) -> str:
         meta = str(root / "enum" / plat / handle / "meta.json")
-        raw = contents.get(meta)
+        raw = metas.get(meta)
         if raw:
             return json.loads(raw).get("handle", handle)
         return handle
 
-    for root, f, plat, handle in jsonl_entries:
+    texts = iter_data([e[1] for e in jsonl_entries])
+    for (root, _, plat, handle), (_, text) in zip(jsonl_entries, texts):
         progs.add(f"{plat}/{resolved_handle(root, plat, handle)}")
-        for line in contents[f].splitlines():
+        for line in text.splitlines():
             if not line:
                 continue
             r = json.loads(line)
@@ -1041,20 +1077,16 @@ def load_dns_snapshots(
                         wc_cnames.add(cnames[0])
                         wc_cnames.add(cnames[-1])
             else:
-                prev = records.get(h)
-                if prev is None or (not prev.get("a") and r.get("a")):
-                    records[h] = {
-                        "a": r.get("a") or [],
-                        "aaaa": r.get("aaaa") or [],
-                        "cname": r.get("cname") or [],
-                    }
+                if h not in records or (r.get("a") and not records[h].get("a")):
+                    records[h] = line.encode()
 
-    for root, f, plat, handle in txt_entries:
+    texts = iter_data([e[1] for e in txt_entries])
+    for (root, _, plat, handle), (_, text) in zip(txt_entries, texts):
         progs.add(f"{plat}/{resolved_handle(root, plat, handle)}")
-        for line in contents[f].splitlines():
+        for line in text.splitlines():
             h = line.strip().lower().rstrip(".")
             if h and h not in records:
-                records[h] = {}
+                records[h] = b""
 
     return records, progs, wc_zones
 
@@ -1072,8 +1104,10 @@ def load_alive_http(
     roots: list[tuple[Path, bool]],
     needed_progs: set[str],
     dir_to_prog: dict[str, str] | None = None,
+    hosts: Container[str] | None = None,
 ) -> dict[str, dict]:
-    """Lazily read <root>/enum/<plat>/<handle>/alive.jsonl for programs in needed_progs."""
+    """Lazily read <root>/enum/<plat>/<handle>/alive.jsonl for programs in needed_progs.
+    With hosts, only the records of those hosts are kept."""
     if not needed_progs:
         return {}
 
@@ -1110,10 +1144,9 @@ def load_alive_http(
     if not selected_files:
         return {}
 
-    contents = read_data_many(selected_files)
     records: dict[str, dict] = {}
-    for f in selected_files:
-        for line in contents[f].splitlines():
+    for _, text in iter_data(selected_files):
+        for line in text.splitlines():
             if not line:
                 continue
             try:
@@ -1125,6 +1158,8 @@ def load_alive_http(
                 continue
             if "://" in h:
                 h = h.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0]
+            if hosts is not None and h not in hosts:
+                continue
             cand = {
                 "status_code": r.get("status_code") or 0,
                 "content_length": r.get("content_length") or 0,
@@ -1212,15 +1247,23 @@ def main() -> int:
     )
     bykey = {(p.root, p.key): p for p in progs}
     tlds = load_tlds(args.tlds)
-    out: dict[str, dict] = {}  # item -> {progs:set, bounty:bool, src:set}
+    out: dict[str, dict] = {}  # item -> {progs:frozenset, bounty:bool, src:frozenset}
+    # Most items have the same few sets. Sharing them saves hundreds of bytes per item.
+    shared_sets: dict[frozenset, frozenset] = {}
+
+    def with_member(old: frozenset, member: str) -> frozenset:
+        if member in old:
+            return old
+        new = old | {member}
+        return shared_sets.setdefault(new, new)
 
     def add(item, prog, bounty, src):
         if args.bounty_only and not bounty:
             return
-        e = out.setdefault(item, {"progs": set(), "bounty": False, "src": set()})
-        e["progs"].add(prog.key)
+        e = out.setdefault(item, {"progs": frozenset(), "bounty": False, "src": frozenset()})
+        e["progs"] = with_member(e["progs"], prog.key)
         e["bounty"] |= bounty
-        e["src"].add(src)
+        e["src"] = with_member(e["src"], src)
 
     tld_expanded = set()
     for pr in progs:
@@ -1264,7 +1307,6 @@ def main() -> int:
         dns_records, snapshots, wc_zones = load_dns_snapshots(roots)
 
     dir_to_prog: dict[str, str] | None = None
-    enum_contents: dict[str, str] = {}
     if args.mode == "hosts" and not args.no_enum:
         dir_to_prog = {}
         enum_entries: list[tuple[Path, str, str, str]] = []
@@ -1275,18 +1317,19 @@ def main() -> int:
                 meta = os.path.join(os.path.dirname(f), "meta.json")
                 if data_exists(meta):
                     meta_paths.append(meta)
-        enum_contents = read_data_many([e[1] for e in enum_entries] + list(set(meta_paths)))
-        for root, f, plat, handle in enum_entries:
+        metas = read_data_many(list(set(meta_paths)))
+        texts = iter_data([e[1] for e in enum_entries])
+        for (root, f, plat, handle), (_, text) in zip(enum_entries, texts):
             d = os.path.dirname(f)
             meta = os.path.join(d, "meta.json")
-            if meta in enum_contents:
-                handle = json.loads(enum_contents[meta]).get("handle", handle)
+            if meta in metas:
+                handle = json.loads(metas[meta]).get("handle", handle)
             pkey = f"{plat}/{handle}"
             dir_to_prog[d] = pkey
             pr = bykey.get((root, pkey))
             if pr is None:
                 continue  # program filtered out or no longer listed
-            for line in enum_contents[f].splitlines():
+            for line in text.splitlines():
                 h = line.strip().lower().rstrip(".")
                 if args.resolved and h not in dns_records:
                     continue
@@ -1304,7 +1347,7 @@ def main() -> int:
             and (not args.bounty_only or pr.fallback_bounty)
         ]
         fb_targets = [(pr.root, *pr.key.split("/", 1)) for pr in fb_progs if "/" in pr.key]
-        fb_data = load_enum_fallback(fb_targets, preloaded_contents=enum_contents)
+        fb_data = load_enum_fallback(fb_targets)
         fb_used = 0
         for pr in fb_progs:
             fb = fb_data.get((pr.root, pr.key))
@@ -1367,7 +1410,7 @@ def main() -> int:
             big_zones = {z for z, c in zone_counts.items() if c >= HTTP_CLUSTER_MIN_SIZE}
             if big_zones:
                 needed_progs = {k for h, e in out.items() if parent_zone(h) in big_zones for k in e["progs"]}
-                http_records = load_alive_http(roots, needed_progs, dir_to_prog=dir_to_prog)
+                http_records = load_alive_http(roots, needed_progs, dir_to_prog=dir_to_prog, hosts=out)
         dropped = filter_hosts(
             out,
             dns_records=dns_records,
