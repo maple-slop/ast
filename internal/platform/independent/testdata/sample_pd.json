@@ -1,0 +1,70 @@
+{
+  "programs": [
+    {
+      "name": "Google",
+      "url": "https://www.google.com/about/appsecurity/reward-program/",
+      "bounty": true,
+      "domains": ["google.com", "youtube.com.", "google.md", "-bad.com", "bad-.com", "invalid_host", "1.2.3.4", "foo.a", "1.2.3.4a"]
+    },
+    {
+      "name": "Apple",
+      "url": "https://security.apple.com",
+      "bounty": true,
+      "domains": ["apple.com", "icloud.com"]
+    },
+    {
+      "name": "Facebook",
+      "url": "https://www.facebook.com/whitehat",
+      "bounty": true,
+      "domains": ["facebook.com", "fb.com"]
+    },
+    {
+      "name": "Swiss VDP",
+      "url": "https://app.bugbounty.ch/public/engagement/details/abc",
+      "bounty": false,
+      "domains": ["swiss.example"]
+    },
+    {
+      "name": "Example Bounty",
+      "url": "https://www.example.com/security/",
+      "bounty": false,
+      "domains": ["example.com", "extra.example.com"]
+    },
+    {
+      "name": "Zürcher Pathé",
+      "url": "https://zp.example.org/vdp/",
+      "bounty": false,
+      "domains": ["zp.example.org", "extra.zp.example.org"]
+    },
+    {
+      "name": "H1 Program",
+      "url": "https://hackerone.com/h1prog",
+      "bounty": true,
+      "domains": ["h1.example"]
+    },
+    {
+      "name": "BC Program",
+      "url": "https://bugcrowd.com/bcprog",
+      "bounty": true,
+      "domains": ["bc.example"]
+    },
+    {
+      "name": "Intigriti Program",
+      "url": "https://app.intigriti.com/programs/co/prog",
+      "bounty": true,
+      "domains": ["intigriti.example"]
+    },
+    {
+      "name": "YWH Program",
+      "url": "https://yeswehack.com/programs/ywhprog",
+      "bounty": true,
+      "domains": ["ywh.example"]
+    },
+    {
+      "name": "HP Program",
+      "url": "https://hackenproof.com/co/prog",
+      "bounty": true,
+      "domains": ["hp.example"]
+    }
+  ]
+}

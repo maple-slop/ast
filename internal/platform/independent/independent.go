@@ -1,5 +1,6 @@
-// Package independent imports self-hosted programs from the community-maintained
-// Lissy93/bug-bounties directory (independent-programs.yml).
+// Package independent imports self-hosted and otherwise unscraped programs from:
+//   - Lissy93/bug-bounties (independent-programs.yml)
+//   - projectdiscovery/public-bugbounty-programs (dist/data.json, filtered to non-scraped platforms)
 package independent
 
 import (
@@ -29,26 +30,54 @@ const (
 )
 
 type Scraper struct {
-	deps platform.Deps
-	url  string
+	deps  platform.Deps
+	url   string
+	pdURL string
 }
 
-func New(deps platform.Deps) *Scraper { return &Scraper{deps: deps, url: DefaultURL} }
+func New(deps platform.Deps) *Scraper {
+	return &Scraper{deps: deps, url: DefaultURL, pdURL: DefaultProjectDiscoveryURL}
+}
 
-// NewWithURL is New with a custom source URL (tests).
+// NewWithURL is New with a custom Lissy93 source URL only (tests).
 func NewWithURL(deps platform.Deps, u string) *Scraper { return &Scraper{deps: deps, url: u} }
+
+// NewWithURLs is New with custom Lissy93 and ProjectDiscovery source URLs (tests).
+func NewWithURLs(deps platform.Deps, lissyURL, pdURL string) *Scraper {
+	return &Scraper{deps: deps, url: lissyURL, pdURL: pdURL}
+}
 
 func (s *Scraper) Name() string { return name }
 
 func (s *Scraper) Scrape(ctx context.Context) ([]platform.Program, error) {
-	body, err := s.deps.Fetcher.GetBody(ctx, s.url, nil, maxBody)
-	if err != nil {
-		return nil, fmt.Errorf("fetch: %w", err)
+	now := time.Now().UTC()
+	var entries []entry
+	if s.url != "" {
+		body, err := s.deps.Fetcher.GetBody(ctx, s.url, nil, maxBody)
+		if err != nil {
+			return nil, fmt.Errorf("fetch lissy93: %w", err)
+		}
+		lissyEntries, err := parseLissyEntries(body, now)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, lissyEntries...)
 	}
-	programs, err := Parse(body, time.Now().UTC())
-	if err != nil {
-		return nil, err
+	if s.pdURL != "" {
+		body, err := s.deps.Fetcher.GetBody(ctx, s.pdURL, nil, maxBody)
+		if err != nil {
+			return nil, fmt.Errorf("fetch projectdiscovery: %w", err)
+		}
+		pdEntries, err := parsePDEntries(body, now)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, pdEntries...)
 	}
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("no sources configured")
+	}
+	programs := finalizeEntries(entries)
 	log.Info().Str("platform", name).Int("count", len(programs)).Msg("parsed independent programs")
 	return programs, nil
 }
@@ -128,9 +157,37 @@ type company struct {
 	OutOfScope  stringList        `yaml:"out_of_scope"`
 }
 
-// Parse converts the upstream YAML into programs. Unusable entries are skipped with a warning;
+type entry struct {
+	slug      string
+	canonURL  string
+	hasStatus bool
+	prog      platform.Program
+}
+
+// Parse converts the upstream Lissy93 YAML into programs. Unusable entries are skipped with a warning;
 // an error is returned only when the document as a whole looks broken.
 func Parse(body []byte, fetchedAt time.Time) ([]platform.Program, error) {
+	entries, err := parseLissyEntries(body, fetchedAt)
+	if err != nil {
+		return nil, err
+	}
+	return finalizeEntries(entries), nil
+}
+
+// ParseCombined parses both Lissy93 YAML and ProjectDiscovery JSON and merges overlapping programs.
+func ParseCombined(lissyBody, pdBody []byte, fetchedAt time.Time) ([]platform.Program, error) {
+	lissyEntries, err := parseLissyEntries(lissyBody, fetchedAt)
+	if err != nil {
+		return nil, err
+	}
+	pdEntries, err := parsePDEntries(pdBody, fetchedAt)
+	if err != nil {
+		return nil, err
+	}
+	return finalizeEntries(append(lissyEntries, pdEntries...)), nil
+}
+
+func parseLissyEntries(body []byte, fetchedAt time.Time) ([]entry, error) {
 	var doc struct {
 		Companies []yaml.Node `yaml:"companies"`
 	}
@@ -141,11 +198,6 @@ func Parse(body []byte, fetchedAt time.Time) ([]platform.Program, error) {
 		return nil, fmt.Errorf("no companies in yaml")
 	}
 
-	type entry struct {
-		c    company
-		slug string
-		url  string
-	}
 	var entries []entry
 	invalid := 0
 	for i := range doc.Companies {
@@ -171,7 +223,12 @@ func Parse(body []byte, fetchedAt time.Time) ([]platform.Program, error) {
 			log.Warn().Str("company", c.Company).Msg("independent: skip entry with empty handle")
 			continue
 		}
-		entries = append(entries, entry{c: c, slug: slug, url: c.URL})
+		entries = append(entries, entry{
+			slug:      slug,
+			canonURL:  canonicalURL(c.URL),
+			hasStatus: strings.TrimSpace(c.Status) != "",
+			prog:      toProgram(c, "", fetchedAt),
+		})
 	}
 	total := len(doc.Companies)
 	if len(entries) == 0 {
@@ -180,48 +237,80 @@ func Parse(body []byte, fetchedAt time.Time) ([]platform.Program, error) {
 	if float64(invalid) > maxInvalidRatio*float64(total) {
 		return nil, fmt.Errorf("%d of %d companies invalid; upstream format changed?", invalid, total)
 	}
+	return entries, nil
+}
 
+func finalizeEntries(entries []entry) []platform.Program {
 	// Handles become enum/independent/<handle> directories, so they must be stable: a slug collision
-	// between different policy URLs is resolved with a hash of the URL (independent of entry order);
-	// entries sharing slug and URL are merged.
+	// between different policy URLs is resolved with a hash of the canonical URL (independent of entry
+	// order); entries sharing slug and canonical URL are merged.
 	urlsBySlug := map[string]map[string]bool{}
 	for _, e := range entries {
 		if urlsBySlug[e.slug] == nil {
 			urlsBySlug[e.slug] = map[string]bool{}
 		}
-		urlsBySlug[e.slug][e.url] = true
+		urlsBySlug[e.slug][e.canonURL] = true
 	}
-	byHandle := map[string]*platform.Program{}
+	type merged struct {
+		prog      platform.Program
+		hasStatus bool
+	}
+	byHandle := map[string]*merged{}
 	var order []string
 	for _, e := range entries {
 		handle := e.slug
 		if len(urlsBySlug[e.slug]) > 1 {
-			sum := sha256.Sum256([]byte(e.url))
+			sum := sha256.Sum256([]byte(e.canonURL))
 			handle = e.slug + "-" + hex.EncodeToString(sum[:])[:6]
 		}
-		p := toProgram(e.c, handle, fetchedAt)
+		p := e.prog
+		p.Handle = handle
 		if prev, ok := byHandle[handle]; ok {
-			log.Warn().Str("handle", handle).Msg("independent: merging duplicate entry")
-			prev.OffersBounty = prev.OffersBounty || p.OffersBounty
-			prev.Paused = prev.Paused && p.Paused
-			prev.Managed = prev.Managed || p.Managed
-			prev.Scopes = dedupScopes(append(prev.Scopes, p.Scopes...))
+			log.Debug().Str("handle", handle).Msg("independent: merging duplicate entry")
+			prev.prog.OffersBounty = prev.prog.OffersBounty || p.OffersBounty
+			switch {
+			case prev.hasStatus && e.hasStatus:
+				prev.prog.Paused = prev.prog.Paused && p.Paused
+			case e.hasStatus:
+				prev.prog.Paused = p.Paused
+				prev.hasStatus = true
+			}
+			prev.prog.Managed = prev.prog.Managed || p.Managed
+			prev.prog.Scopes = dedupScopes(append(prev.prog.Scopes, p.Scopes...))
 			continue
 		}
-		byHandle[handle] = &p
+		byHandle[handle] = &merged{prog: p, hasStatus: e.hasStatus}
 		order = append(order, handle)
 	}
 	sort.Strings(order)
 	programs := make([]platform.Program, 0, len(order))
 	for _, h := range order {
-		programs = append(programs, *byHandle[h])
+		programs = append(programs, byHandle[h].prog)
 	}
-	return programs, nil
+	return programs
+}
+
+// canonicalURL normalizes policy URLs for deduplication so minor differences (scheme, www., trailing
+// dot/slash) merge into one program instead of splitting handles.
+func canonicalURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "/"))
+	}
+	host := strings.TrimPrefix(strings.TrimSuffix(strings.ToLower(u.Hostname()), "."), "www.")
+	if port := u.Port(); port != "" && port != "80" && port != "443" {
+		host += ":" + port
+	}
+	path := strings.TrimRight(u.EscapedPath(), "/")
+	if u.RawQuery != "" {
+		return host + path + "?" + u.RawQuery
+	}
+	return host + path
 }
 
 func validPolicyURL(s string) bool {
 	u, err := url.Parse(s)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""
 }
 
 func toProgram(c company, handle string, fetchedAt time.Time) platform.Program {

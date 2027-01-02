@@ -128,6 +128,15 @@ func readFixture(t *testing.T) []byte {
 	return b
 }
 
+func readPDFixture(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile("testdata/sample_pd.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
 func TestParseFixture(t *testing.T) {
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	progs, err := Parse(readFixture(t), now)
@@ -271,5 +280,228 @@ func TestScrapeHTTP(t *testing.T) {
 		if _, err := NewWithURL(deps, srv.URL+path).Scrape(ctx); err == nil {
 			t.Errorf("%s: expected error", path)
 		}
+	}
+}
+
+func TestParseProjectDiscovery(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	progs, err := ParseProjectDiscovery(readPDFixture(t), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byHandle := map[string]platform.Program{}
+	for _, p := range progs {
+		byHandle[p.Handle] = p
+	}
+	// 5 major-platform entries (hackerone, bugcrowd, intigriti, yeswehack, hackenproof) skipped.
+	if len(progs) != 6 {
+		t.Fatalf("got %d programs, want 6: %v", len(progs), byHandle)
+	}
+	for _, skipped := range []string{"h1-program", "bc-program", "intigriti-program", "ywh-program", "hp-program"} {
+		if _, ok := byHandle[skipped]; ok {
+			t.Errorf("should have filtered scraped platform program %q", skipped)
+		}
+	}
+	// Google keeps youtube.com (trailing dot stripped, not filtered by sharedHosts) and real TLDs
+	// like .md, while dropping invalid/hyphen-edge/IP/bad-TLD domains.
+	g := byHandle["google"]
+	wantGoogle := []sc{
+		{"*.google.com", platform.AssetWildcard, true},
+		{"*.google.md", platform.AssetWildcard, true},
+		{"*.youtube.com", platform.AssetWildcard, true},
+	}
+	if !g.OffersBounty || !equal(simplify(g.Scopes), wantGoogle) {
+		t.Errorf("google: bounty=%v scopes=%v, want %v", g.OffersBounty, simplify(g.Scopes), wantGoogle)
+	}
+	// Facebook keeps facebook.com.
+	fb := byHandle["facebook"]
+	wantFB := []sc{
+		{"*.facebook.com", platform.AssetWildcard, true},
+		{"*.fb.com", platform.AssetWildcard, true},
+	}
+	if !fb.OffersBounty || !equal(simplify(fb.Scopes), wantFB) {
+		t.Errorf("facebook: bounty=%v scopes=%v, want %v", fb.OffersBounty, simplify(fb.Scopes), wantFB)
+	}
+	// Unscraped smaller platforms like bugbounty.ch are kept.
+	sw, ok := byHandle["swiss-vdp"]
+	if !ok || sw.OffersBounty || !equal(simplify(sw.Scopes), []sc{{"*.swiss.example", platform.AssetWildcard, true}}) {
+		t.Errorf("swiss-vdp: %+v", sw)
+	}
+}
+
+func TestParseProjectDiscoveryErrors(t *testing.T) {
+	for name, body := range map[string]string{
+		"invalid json":   `{`,
+		"empty":          ``,
+		"no programs":    `{"programs": []}`,
+		"all scraped":    `{"programs": [{"name": "H1", "url": "https://hackerone.com/h1", "domains": ["h1.com"]}]}`,
+		"no domains":     `{"programs": [{"name": "A", "url": "https://a.example", "domains": []}, {"name": "B", "url": "https://b.example"}]}`,
+		"mostly invalid": `{"programs": [{"name": "", "url": "https://a.example"}, {"name": "B", "url": "ftp://b.example"}, {"name": "C", "url": "https://c.example", "domains": ["c.example"]}]}`,
+	} {
+		if _, err := ParseProjectDiscovery([]byte(body), time.Time{}); err == nil {
+			t.Errorf("%s: expected error", name)
+		}
+	}
+	// A few invalid entries below maxInvalidRatio are skipped without failing.
+	body := `{"programs": [
+		{"name": "Bad", "url": "https://:443/nohost", "domains": ["bad.example"]},
+		{"name": "A", "url": "https://a.example", "domains": ["a.example"]},
+		{"name": "B", "url": "https://b.example", "domains": ["b.example"]},
+		{"name": "C", "url": "https://c.example", "domains": ["c.example"]},
+		{"name": "D", "url": "https://d.example", "domains": ["d.example"]},
+		{"name": "E", "url": "https://e.example", "domains": ["e.example"]}
+	]}`
+	progs, err := ParseProjectDiscovery([]byte(body), time.Time{})
+	if err != nil || len(progs) != 5 {
+		t.Errorf("below maxInvalidRatio: got %d programs, err %v", len(progs), err)
+	}
+}
+
+func TestIsScrapedPlatformURL(t *testing.T) {
+	cases := map[string]bool{
+		"https://hackerone.com/acme":            true,
+		"https://WWW.HACKERONE.COM:443/acme":    true,
+		"https://app.intigriti.com./programs/a": true,
+		"https://dashboard.hackenproof.com/x":   true,
+		"https://yeswehack.com/programs/x":      true,
+		"https://bugcrowd.com/x":                true,
+		"https://notbugcrowd.com/x":             false,
+		"https://app.bugbounty.ch/x":            false,
+		"https://security.apple.com":            false,
+	}
+	for u, want := range cases {
+		if got := isScrapedPlatformURL(u); got != want {
+			t.Errorf("isScrapedPlatformURL(%q) = %v, want %v", u, got, want)
+		}
+	}
+}
+
+func TestCanonicalURL(t *testing.T) {
+	cases := [][2]string{
+		{"https://www.Example.COM./security/", "example.com/security"},
+		{"http://example.com:80/security", "example.com/security"},
+		{"https://example.com:443/security#top", "example.com/security"},
+		{"https://example.com:8443/security?a=1", "example.com:8443/security?a=1"},
+	}
+	for _, c := range cases {
+		if got := canonicalURL(c[0]); got != c[1] {
+			t.Errorf("canonicalURL(%q) = %q, want %q", c[0], got, c[1])
+		}
+	}
+}
+
+func TestParsePDDomain(t *testing.T) {
+	valid := map[string]string{
+		"Google.COM":           "*.google.com",
+		"https://example.com/": "*.example.com",
+		"*.sub.example.com":    "*.sub.example.com",
+		".example.org.":        "*.example.org",
+		"example.md":           "*.example.md",
+		"example.zip":          "*.example.zip",
+		"example.xn--p1ai":     "*.example.xn--p1ai",
+	}
+	for in, want := range valid {
+		sc, ok := parsePDDomain(in)
+		if !ok || sc.Identifier != want || sc.Type != platform.AssetWildcard || !sc.Eligible {
+			t.Errorf("parsePDDomain(%q) = (%+v, %v), want %q", in, sc, ok, want)
+		}
+	}
+	for _, bad := range []string{"", "localhost", "-foo.com", "foo-.com", "foo.a", "1.2.3.4", "1.2.3.4a", "a_b.com", strings.Repeat("a", 64) + ".com", strings.Repeat("a.", 128) + "com"} {
+		if sc, ok := parsePDDomain(bad); ok {
+			t.Errorf("parsePDDomain(%q) unexpectedly accepted: %+v", bad, sc)
+		}
+	}
+}
+
+func TestFinalizeEntriesEdgeCases(t *testing.T) {
+	// Status-less PD entry before a paused Lissy93 entry on the same slug+URL must still end up paused.
+	pdFirst := []entry{
+		{slug: "acme", canonURL: "acme.example/sec", hasStatus: false, prog: platform.Program{Platform: name, Name: "Acme", URL: "https://acme.example/sec"}},
+		{slug: "acme", canonURL: "acme.example/sec", hasStatus: true, prog: platform.Program{Platform: name, Name: "Acme", URL: "https://acme.example/sec", Paused: true}},
+	}
+	got := finalizeEntries(pdFirst)
+	if len(got) != 1 || !got[0].Paused {
+		t.Fatalf("PD-before-paused-Lissy: got %+v", got)
+	}
+
+	// Cross-source slug collision with different URLs produces distinct hashed handles independent of order.
+	a := entry{slug: "acme", canonURL: "acme.example/one", prog: platform.Program{Platform: name, Name: "Acme", URL: "https://acme.example/one"}}
+	b := entry{slug: "acme", canonURL: "acme.example/two", prog: platform.Program{Platform: name, Name: "Acme", URL: "https://acme.example/two"}}
+	ab := finalizeEntries([]entry{a, b})
+	ba := finalizeEntries([]entry{b, a})
+	if len(ab) != 2 || ab[0].Handle != ba[0].Handle || ab[1].Handle != ba[1].Handle || !strings.HasPrefix(ab[0].Handle, "acme-") {
+		t.Fatalf("cross-source collision handles not stable: %+v vs %+v", ab, ba)
+	}
+}
+
+func TestParseCombinedAndHTTP(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	lissy := readFixture(t)
+	pd := readPDFixture(t)
+
+	progs, err := ParseCombined(lissy, pd, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byHandle := map[string]platform.Program{}
+	for _, p := range progs {
+		byHandle[p.Handle] = p
+	}
+	// 6 from Lissy + 6 from PD - 2 merged (example-bounty, zurcher-pathe) = 10.
+	if len(progs) != 10 {
+		t.Fatalf("got %d programs, want 10", len(progs))
+	}
+
+	// Example Bounty merged across www./trailing-slash URL difference, keeping Lissy93 metadata + adding PD wildcards.
+	ex := byHandle["example-bounty"]
+	if !ex.OffersBounty || ex.URL != "https://example.com/security" {
+		t.Errorf("example-bounty metadata: %+v", ex)
+	}
+	var hasExtra, hasStatusOOS bool
+	for _, s := range ex.Scopes {
+		if s.Identifier == "*.extra.example.com" && s.Type == platform.AssetWildcard && s.Eligible {
+			hasExtra = true
+		}
+		if s.Identifier == "status.example.com" && !s.Eligible {
+			hasStatusOOS = true
+		}
+	}
+	if !hasExtra || !hasStatusOOS {
+		t.Errorf("example-bounty merged scopes missing expected entries: %+v", ex.Scopes)
+	}
+
+	// Zürcher Pathé was paused in Lissy93; merging PD (which has no status field) must keep Paused=true.
+	zp := byHandle["zurcher-pathe"]
+	if !zp.Paused || !zp.OffersBounty {
+		t.Errorf("zurcher-pathe should remain paused and bounty-eligible after PD merge: %+v", zp)
+	}
+
+	// Combined HTTP scrape: succeeds when both respond, fails if either fails.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/lissy.yml":
+			_, _ = w.Write(lissy)
+		case "/pd.json":
+			_, _ = w.Write(pd)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	deps := platform.Deps{Fetcher: fetcher.New(fetcher.WithMaxRetries(0))}
+	ctx := context.Background()
+
+	got, err := NewWithURLs(deps, srv.URL+"/lissy.yml", srv.URL+"/pd.json").Scrape(ctx)
+	if err != nil || len(got) != 10 {
+		t.Fatalf("combined scrape: %d programs, err %v", len(got), err)
+	}
+	if _, err := NewWithURLs(deps, srv.URL+"/missing.yml", srv.URL+"/pd.json").Scrape(ctx); err == nil {
+		t.Errorf("expected error when lissy source fails")
+	}
+	if _, err := NewWithURLs(deps, srv.URL+"/lissy.yml", srv.URL+"/missing.json").Scrape(ctx); err == nil {
+		t.Errorf("expected error when projectdiscovery source fails")
+	}
+	if _, err := NewWithURLs(deps, "", "").Scrape(ctx); err == nil {
+		t.Errorf("expected error when no sources configured")
 	}
 }
